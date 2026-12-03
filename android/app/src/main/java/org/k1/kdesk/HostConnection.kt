@@ -19,8 +19,8 @@ import java.util.concurrent.LinkedBlockingQueue
 class HostConnection(
     private val port: Int,
     private val deviceName: String,
-    private val screenWidth: Int,
-    private val screenHeight: Int,
+    /** The device's current (width, height); asked again on every reconnect. */
+    private val screenSize: () -> Pair<Int, Int>,
     private val listener: Listener,
 ) {
     interface Listener {
@@ -94,7 +94,8 @@ class HostConnection(
                         it.isDaemon = true
                         it.start()
                     }
-                    outgoing.offer(Protocol.hello(screenWidth, screenHeight, deviceName))
+                    val (sw, sh) = screenSize()
+                    outgoing.offer(Protocol.hello(sw, sh, deviceName))
                     listener.onStatus("Connected.\nApprove the virtual screen on your PC if it asks.")
 
                     val input = DataInputStream(BufferedInputStream(s.getInputStream(), 64 * 1024))

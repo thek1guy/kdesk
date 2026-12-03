@@ -1,0 +1,80 @@
+app-id: org.k1.kdesk
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: kdesk
+
+finish-args:
+  # GTK4 / libadwaita window
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # PipeWire stream from the virtual screen (the portal hands us the fd, but
+  # GStreamer's pipewiresrc also wants the socket)
+  - --filesystem=xdg-run/pipewire-0
+  # The phone connects over adb reverse -> localhost:7420
+  - --share=network
+  # System tray icon (StatusNotifierItem)
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --own-name=org.kde.*
+  # adb: the sandbox can't see USB, so we run the host's adb through
+  # flatpak-spawn --host
+  - --talk-name=org.freedesktop.Flatpak
+  # "Start at login": write ~/.config/autostart/org.k1.kdesk.desktop
+  - --filesystem=xdg-config/autostart:create
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/kdesk/cargo
+  # offline build, crates come from cargo-sources.json
+  build-args:
+    - --share=network   # remove once cargo-sources.json is generated
+
+modules:
+  # Software encoding (x264) isn't bundled: the GNOME runtime ships VA-API
+  # hardware encoding (vah264enc) only. To add x264 for machines without it,
+  # uncomment the two modules below and fill in the sha256.
+  # # H.264 software encoder. Not in the GNOME runtime.
+  # - name: x264
+  #   config-opts:
+  #     - --enable-shared
+  #     - --disable-cli
+  #   sources:
+  #     - type: git
+  #       url: https://code.videolan.org/videolan/x264.git
+  #       branch: stable
+
+  # # GStreamer's x264enc element (just that plugin). Match the runtime's
+  # # GStreamer minor version (`flatpak run --command=gst-inspect-1.0 org.gnome.Platform//49 --version`).
+  # - name: gst-plugins-ugly
+  #   buildsystem: meson
+  #   config-opts:
+  #     - -Dauto_features=disabled
+  #     - -Dx264=enabled
+  #     - -Dgpl=enabled
+  #     - -Ddoc=disabled
+  #     - -Dtests=disabled
+  #     - -Dnls=disabled
+  #   sources:
+  #     - type: archive
+  #       url: https://gstreamer.freedesktop.org/src/gst-plugins-ugly/gst-plugins-ugly-1.26.0.tar.xz
+  #       # flatpak-builder prints the real hash on the first run
+  #       sha256: 0000000000000000000000000000000000000000000000000000000000000000
+
+  - name: kdesk
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release -p kdesk-gtk
+      - install -Dm755 target/release/kdesk /app/bin/kdesk
+      - install -Dm644 crates/kdesk-gtk/data/org.k1.kdesk.desktop /app/share/applications/org.k1.kdesk.desktop
+      - install -Dm644 flatpak/org.k1.kdesk.metainfo.xml /app/share/metainfo/org.k1.kdesk.metainfo.xml
+      - install -Dm644 flatpak/org.k1.kdesk.svg /app/share/icons/hicolor/scalable/apps/org.k1.kdesk.svg
+    sources:
+      - type: dir
+        path: ..
+        skip: [target, .git, android, flatpak/.flatpak-builder, flatpak/build-dir]
+      - cargo-sources.json

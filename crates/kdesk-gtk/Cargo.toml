@@ -1,0 +1,22 @@
+[package]
+name = "kdesk-gtk"
+description = "kDesk host GUI (GTK4 / libadwaita)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "kdesk"
+path = "src/main.rs"
+
+[dependencies]
+kdesk-host = { path = "../kdesk-host" }
+gtk = { package = "gtk4", version = "0.11" }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+async-channel = "2"
+ksni = "0.3"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=kDesk
+Comment=Use your Android device as a wired, touch-enabled second screen
+Exec=kdesk
+Icon=org.k1.kdesk
+Terminal=false
+Categories=Utility;
+StartupNotify=true

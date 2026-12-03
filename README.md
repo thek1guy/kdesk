@@ -20,8 +20,10 @@ host and real touch input).
 | `kdesk-proto` wire protocol | done, unit tested |
 | `kdesk-host` encode pipeline (GStreamer, x264/VA/NVENC) | done, tested on a test pattern: opens on an IDR with in-band SPS/PPS, honours keyframe requests |
 | `kdesk-host` backpressure (drop until next keyframe) | done, unit tested |
-| `kdesk-host` portal session + touch injection | written against ashpd 0.14, **not yet run on a real KDE session** |
-| Android client (`android/`, Kotlin, package `org.k1.kdesk`) | written, **not compiled yet** (no Android SDK where I built it); open in Android Studio and fix whatever it flags |
+| `kdesk-host` virtual screen + touch (portal, libei/EIS) | works on KDE Plasma: virtual monitor appears and multitouch lands on it |
+| `kdesk-host` adb helper (detect phone, set up the tunnel, open the app) | done, parsing and status logic unit tested |
+| Android client (`android/`, Kotlin, package `org.k1.kdesk`) | works on a real phone |
+| `kdesk-gtk` GUI (GTK4 + libadwaita) | done; start/stop, live status, USB setup, settings, tray, autostart. Tray and window behaviour checked against a fake tray host, not yet on a real KDE panel |
 
 ## How it works
 
@@ -33,9 +35,16 @@ host and real touch input).
    permission is stored, so later runs skip the dialog.
 3. KWin creates the monitor, the host reads it from PipeWire and encodes
    low-latency H.264 (no B-frames, SPS/PPS before every IDR).
-4. Touches from the phone are sent to the RemoteDesktop portal in the
-   virtual screen's coordinate space, so they land on that monitor.
-5. If the phone can't keep up, the host drops frames until the next keyframe
+4. Touches from the phone go to the compositor through the portal's libei
+   (EIS) channel. The host picks the touch region that belongs to the virtual
+   screen and places each touch inside it, so they land on that monitor and
+   not on your main one. (Plain portal touch calls are available as
+   `--input touch`, but on KDE they hit the wrong monitor.)
+5. The phone tells the host its screen size, again each time it rotates. On
+   KDE the host turns the virtual monitor to match (portrait or landscape)
+   with `kscreen-doctor`, so rotating the phone rotates the screen. Without
+   `kscreen-doctor` (or with `--no-rotate`) the picture is just letterboxed.
+6. If the phone can't keep up, the host drops frames until the next keyframe
    instead of building up lag.
 
 The protocol is documented at the top of
@@ -51,6 +60,75 @@ framework Views only. Run it on a device or in Waydroid.
 - `HostConnection.kt` dials `127.0.0.1:7420` and reconnects until stopped.
 - `VideoDecoder.kt` is MediaCodec into the SurfaceView. It starts on a keyframe and, when it falls behind, drops everything and asks the host for a new one.
 - `MainActivity.kt` is the full-screen letterboxed video; multitouch is normalised over the video rectangle.
+
+## GUI
+
+`kdesk` is a small GTK4 + libadwaita app around the same host code:
+
+- **Start / Stop** with live status: waiting, approve the virtual screen,
+  streaming (resolution, fps, bitrate).
+- **Phone** row: finds your device over adb, sets up `adb reverse` for you
+  (and again after a replug), and has an *Open on phone* button.
+- **Settings**: encoder, touch input mode, bitrate, port. Saved to
+  `~/.config/kdesk/settings`, applied on the next Start.
+- **Tray icon** (StatusNotifierItem, so KDE and most other desktops).
+  Closing the window hides it to the tray. If your desktop has no tray the
+  close button quits instead.
+- **Start at login** writes `~/.config/autostart/org.k1.kdesk.desktop`. That
+  launches `kdesk --background`: no window, tray icon only, already waiting
+  for the phone. The desktop's screen-share dialog only appears once the phone
+  connects.
+- Menu: *Forget saved screen permission* and *About*.
+
+Build it (it needs the GTK4 and libadwaita development packages, so a plain
+`cargo build` skips it):
+
+```sh
+# Debian / Ubuntu
+sudo apt install libgtk-4-dev libadwaita-1-dev
+# Arch
+sudo pacman -S gtk4 libadwaita
+# Fedora
+sudo dnf install gtk4-devel libadwaita-devel
+
+cargo build --release -p kdesk-gtk
+./target/release/kdesk
+```
+
+To get it in your app launcher, install the binary and the desktop entry:
+
+```sh
+cargo install --path crates/kdesk-gtk      # puts `kdesk` in ~/.cargo/bin
+install -Dm644 crates/kdesk-gtk/data/org.k1.kdesk.desktop \
+  ~/.local/share/applications/org.k1.kdesk.desktop
+# Launchers don't see the PATH from your shell rc, so give the full path:
+sed -i "s|^Exec=.*|Exec=$HOME/.cargo/bin/kdesk|" ~/.local/share/applications/org.k1.kdesk.desktop
+```
+
+"Start at login" uses the path of the running binary, so install first, then
+turn it on from the installed copy.
+
+## Flatpak
+
+```sh
+sudo apt install flatpak-builder     # or your distro's equivalent
+flatpak install flathub org.gnome.Platform//49 org.gnome.Sdk//49 \
+  org.freedesktop.Sdk.Extension.rust-stable//25.08
+./flatpak/build.sh
+flatpak run org.k1.kdesk
+```
+
+Notes on the sandbox:
+
+- **adb** runs on the host through `flatpak-spawn --host adb` (the sandbox can't
+  see USB), so adb still has to be installed on your system.
+- The virtual screen and touch go through the desktop portals, which work the
+  same inside Flatpak.
+- **Start at login** writes `~/.config/autostart/org.k1.kdesk.desktop` with
+  `flatpak run org.k1.kdesk --background`.
+- Encoding uses the runtime's VA-API (`vah264enc`), so it needs a GPU with
+  VA-API. x264 isn't bundled yet; the manifest has the modules commented out
+  if you want software encoding.
 
 ## Build
 
@@ -113,6 +191,8 @@ Options:
 | `-p, --port` | Port to listen on (default 7420, change the `adb reverse` to match) |
 | `-b, --bitrate` | H.264 kbit/s (default 12000; USB has plenty of room, raise it for sharper text) |
 | `-e, --encoder` | `auto`, `x264`, `va` (VA-API), `nv` (NVENC). `auto` prefers hardware |
+| `--input` | `eis` (default): multitouch through the portal's libei channel, placed inside the virtual screen. `touch`: plain portal touch calls. `pointer`: single-finger mouse. `eis` falls back to `touch` if the compositor offers no matching touch region |
+| `--no-rotate` | Don't turn the virtual screen when the phone rotates |
 | `--forget` | Delete the saved portal permission |
 
 Logging goes through `RUST_LOG` (e.g. `RUST_LOG=debug`).
@@ -141,7 +221,11 @@ Hello message is the next thing to add.
 
 ```
 crates/kdesk-proto   wire protocol (shared types, encode/decode, tests)
-crates/kdesk-host    portal.rs   virtual screen + touch via ashpd
+crates/kdesk-gtk     GTK4 / libadwaita GUI (ui, backend, tray, autostart)
+flatpak/             manifest, metainfo, icon, build.sh
+crates/kdesk-host    adb.rs      detect the phone, set up the USB tunnel
+                     eis.rs      touch through the portal's libei channel
+                     portal.rs   virtual screen + touch via ashpd
                      capture.rs  PipeWire -> H.264 via GStreamer
                      server.rs   TCP server, backpressure, session lifecycle
                      config.rs   flags, saved portal permission

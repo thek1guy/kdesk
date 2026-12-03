@@ -91,4 +91,13 @@ class ProtocolTest {
     fun unknownKindIsIgnored() {
         assertEquals(HostMessage.Ignored(0x7f), Protocol.decode(0x7f, ByteArray(0)))
     }
+
+    @Test
+    fun screenSizeMatchesTheHostBytes() {
+        // Same bytes as the Rust header_layout_is_stable test.
+        assertArrayEquals(
+            bytes(0x31, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 2),
+            Protocol.screenSize(1, 2),
+        )
+    }
 }

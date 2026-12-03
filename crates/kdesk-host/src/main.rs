@@ -1,10 +1,5 @@
-mod capture;
-mod config;
-mod eis;
-mod portal;
-mod server;
-
 use anyhow::Result;
+use kdesk_host::{config, server};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -30,5 +25,11 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    server::run(cfg).await
+    // No GUI: events go nowhere (the log has them), Ctrl+C stops the server.
+    let (ctl, stop) = server::Control::new(|_| {});
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = stop.send(true);
+    });
+    server::run(cfg, ctl).await
 }

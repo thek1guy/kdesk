@@ -206,10 +206,30 @@ mod imp {
                 .context("linking the capture pipeline")?;
 
             let key_target = sink.downgrade();
+            // The picture size can change mid-stream (the virtual monitor was
+            // rotated or resized). Tell the consumer, before the first frame
+            // at the new size, so the client can refit.
+            let mut last_dims: Option<(u32, u32)> = None;
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |s| {
                         let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let dims = sample.caps().and_then(|c| c.structure(0)).and_then(|st| {
+                            let w = st.get::<i32>("width").ok()?;
+                            let h = st.get::<i32>("height").ok()?;
+                            (w > 0 && h > 0).then_some((w as u32, h as u32))
+                        });
+                        if let Some((width, height)) = dims {
+                            if last_dims != Some((width, height)) {
+                                last_dims = Some((width, height));
+                                on_frame(Message::Config {
+                                    version: kdesk_proto::PROTOCOL_VERSION,
+                                    width,
+                                    height,
+                                    codec: kdesk_proto::CODEC_H264,
+                                });
+                            }
+                        }
                         let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
 
@@ -328,7 +348,9 @@ mod imp {
 
             type Frames = Vec<(u8, Vec<u8>)>;
             let frames: Arc<Mutex<Frames>> = Arc::default();
+            let sizes: Arc<Mutex<Vec<(u32, u32)>>> = Arc::default();
             let seen = frames.clone();
+            let seen_sizes = sizes.clone();
             let asked = Arc::new(AtomicBool::new(false));
             let asked_cb = asked.clone();
             let cap = Capture::with_source(
@@ -337,6 +359,10 @@ mod imp {
                 EncoderPref::X264,
                 4000,
                 move |msg| {
+                    if let Message::Config { width, height, .. } = msg {
+                        seen_sizes.lock().unwrap().push((width, height));
+                        return Feedback::Continue;
+                    }
                     let Message::Video { flags, data, .. } = msg else {
                         return Feedback::Continue;
                     };
@@ -361,6 +387,9 @@ mod imp {
                 std::thread::sleep(Duration::from_millis(50));
             }
             drop(cap);
+
+            // The stream size is announced once, before the first frame.
+            assert_eq!(*sizes.lock().unwrap(), vec![(320, 240)]);
 
             let frames = frames.lock().unwrap();
             assert!(frames.len() >= 30, "only {} frames arrived", frames.len());

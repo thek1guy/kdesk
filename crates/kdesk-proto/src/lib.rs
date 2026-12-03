@@ -22,6 +22,7 @@
 //! | 0x20 | Ping   | either       | token u64                                             |
 //! | 0x21 | Pong   | either       | token u64                                             |
 //! | 0x30 | RequestKeyframe | client->host | (empty)                                      |
+//! | 0x31 | ScreenSize | client->host | width u32, height u32 (the device's screen as it is now) |
 //!
 //! Touch coordinates are normalised: `0` is the left/top edge of the video and
 //! `65535` the right/bottom edge, so the client never needs to know the stream
@@ -44,6 +45,7 @@ pub const KIND_TOUCH: u8 = 0x10;
 pub const KIND_PING: u8 = 0x20;
 pub const KIND_PONG: u8 = 0x21;
 pub const KIND_REQUEST_KEYFRAME: u8 = 0x30;
+pub const KIND_SCREEN_SIZE: u8 = 0x31;
 
 pub const CODEC_H264: u8 = 1;
 
@@ -115,6 +117,9 @@ pub enum Message {
     Pong(u64),
     /// Client's decoder (re)started and needs an IDR to begin from.
     RequestKeyframe,
+    /// The device's screen size right now (sent again when it rotates), so the
+    /// host can turn the virtual monitor to match.
+    ScreenSize { width: u32, height: u32 },
 }
 
 /// Split a 5-byte header into `(kind, payload_len)`.
@@ -149,6 +154,7 @@ impl Message {
             Message::Ping(_) => KIND_PING,
             Message::Pong(_) => KIND_PONG,
             Message::RequestKeyframe => KIND_REQUEST_KEYFRAME,
+            Message::ScreenSize { .. } => KIND_SCREEN_SIZE,
         }
     }
 
@@ -201,6 +207,10 @@ impl Message {
             }
             Message::Ping(t) | Message::Pong(t) => payload.extend_from_slice(&t.to_be_bytes()),
             Message::RequestKeyframe => {}
+            Message::ScreenSize { width, height } => {
+                payload.extend_from_slice(&width.to_be_bytes());
+                payload.extend_from_slice(&height.to_be_bytes());
+            }
         }
         let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
         frame.push(self.kind());
@@ -264,6 +274,13 @@ impl Message {
                 })
             }
             KIND_REQUEST_KEYFRAME => Ok(Message::RequestKeyframe),
+            KIND_SCREEN_SIZE => {
+                need(kind, p, 8)?;
+                Ok(Message::ScreenSize {
+                    width: u32::from_be_bytes([p[0], p[1], p[2], p[3]]),
+                    height: u32::from_be_bytes([p[4], p[5], p[6], p[7]]),
+                })
+            }
             other => Err(ProtoError::UnknownKind(other)),
         }
     }
@@ -308,6 +325,10 @@ mod tests {
         roundtrip(Message::Ping(42));
         roundtrip(Message::Pong(u64::MAX));
         roundtrip(Message::RequestKeyframe);
+        roundtrip(Message::ScreenSize {
+            width: 1080,
+            height: 2400,
+        });
     }
 
     #[test]
@@ -348,5 +369,9 @@ mod tests {
             vec![0x20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]
         );
         assert_eq!(Message::RequestKeyframe.encode(), vec![0x30, 0, 0, 0, 0]);
+        assert_eq!(
+            Message::ScreenSize { width: 1, height: 2 }.encode(),
+            vec![0x31, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 2]
+        );
     }
 }

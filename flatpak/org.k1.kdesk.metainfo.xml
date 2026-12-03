@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.k1.kdesk</id>
+  <name>kDesk</name>
+  <summary>Use an Android device as a wired, touch-enabled second screen</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer_name>thek1guy</developer_name>
+  <url type="homepage">https://github.com/thek1guy/kdesk</url>
+  <url type="bugtracker">https://github.com/thek1guy/kdesk/issues</url>
+  <launchable type="desktop-id">org.k1.kdesk.desktop</launchable>
+  <description>
+    <p>kDesk turns an Android phone or tablet into an extra monitor for your Linux desktop over a USB cable. The screen is a real virtual monitor, and touches on the device land on it as multitouch input.</p>
+    <p>You need the Android app on the device, USB debugging enabled, and adb installed on the host.</p>
+  </description>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-11-13"/>
+  </releases>
+</component>

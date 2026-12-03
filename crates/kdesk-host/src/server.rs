@@ -2,6 +2,7 @@
 //! `adb reverse`), serves one client at a time.
 
 use anyhow::{bail, Context, Result};
+use crate::display;
 use kdesk_proto::{Message, TouchAction, CODEC_H264, HEADER_LEN, PROTOCOL_VERSION};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,43 +10,118 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{tcp::OwnedReadHalf, TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::capture::{Capture, Feedback};
 use crate::config::Config;
 use crate::portal::PortalSession;
 
+/// What the server tells whoever is driving it (the GUI, or nobody).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Listening for the phone on this port.
+    Listening { port: u16 },
+    /// A phone connected and said hello; waiting for the virtual screen.
+    ClientConnected { name: String },
+    /// Virtual screen is up and video is flowing.
+    Streaming {
+        width: u32,
+        height: u32,
+        input: String,
+    },
+    /// Once a second while streaming.
+    Stats { fps: u32, kbps: u32 },
+    /// The phone went away (`reason` is set if it ended with an error).
+    ClientDisconnected { reason: Option<String> },
+    /// The server has shut down.
+    Stopped,
+}
+
+/// Hooks for the thing driving the server: where to send [`Event`]s and how
+/// to ask it to stop.
+#[derive(Clone)]
+pub struct Control {
+    events: Arc<dyn Fn(Event) + Send + Sync>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Control {
+    /// Returns the control to hand to [`run`] and the sender that stops it
+    /// (`send(true)`).
+    pub fn new(events: impl Fn(Event) + Send + Sync + 'static) -> (Self, watch::Sender<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (
+            Self {
+                events: Arc::new(events),
+                shutdown: rx,
+            },
+            tx,
+        )
+    }
+
+    fn emit(&self, event: Event) {
+        (self.events)(event);
+    }
+
+    /// Resolves once shutdown was requested (or the sender is gone).
+    async fn stopped(&self) {
+        let mut rx = self.shutdown.clone();
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// How many encoded frames may wait for the socket before we start dropping.
 const QUEUE_DEPTH: usize = 12;
 /// Don't ask the encoder for keyframes more often than this.
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(400);
 
-pub async fn run(cfg: Config) -> Result<()> {
+/// Serve phones until `ctl` asks us to stop. Returns an error only if the
+/// port can't be bound; a failed client session just ends that session.
+pub async fn run(cfg: Config, ctl: Control) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", cfg.port))
         .await
-        .with_context(|| format!("binding 127.0.0.1:{}", cfg.port))?;
+        .with_context(|| format!("binding 127.0.0.1:{} (is kdesk already running?)", cfg.port))?;
     info!(
         "listening on 127.0.0.1:{} - run: adb reverse tcp:{} tcp:{}",
         cfg.port, cfg.port, cfg.port
     );
+    ctl.emit(Event::Listening { port: cfg.port });
 
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
                 info!("client connected from {peer}");
-                match serve_client(stream, &cfg).await {
-                    Ok(()) => info!("client disconnected"),
-                    Err(e) => warn!("client session ended: {e:#}"),
+                let reason = match serve_client(stream, &cfg, &ctl).await {
+                    Ok(()) => {
+                        info!("client disconnected");
+                        None
+                    }
+                    Err(e) => {
+                        warn!("client session ended: {e:#}");
+                        Some(format!("{e:#}"))
+                    }
+                };
+                ctl.emit(Event::ClientDisconnected { reason });
+                if *ctl.shutdown.borrow() {
+                    break;
                 }
+                ctl.emit(Event::Listening { port: cfg.port });
             }
-            _ = tokio::signal::ctrl_c() => {
-                info!("shutting down");
-                return Ok(());
-            }
+            _ = ctl.stopped() => break,
         }
     }
+    info!("shutting down");
+    ctl.emit(Event::Stopped);
+    Ok(())
 }
 
 /// Decides, per frame, whether to forward or drop. After a drop it stays in
@@ -55,12 +131,19 @@ struct FrameSink {
     tx: mpsc::Sender<Message>,
     dropping: AtomicBool,
     last_request: Mutex<Instant>,
+    /// The size the client was last told about.
+    dims: Mutex<(u32, u32)>,
+    /// A size announcement that didn't fit in the queue yet. Goes out ahead of
+    /// the next video frame.
+    pending_config: Mutex<Option<Message>>,
 }
 
 impl FrameSink {
-    fn new(tx: mpsc::Sender<Message>) -> Self {
+    fn new(tx: mpsc::Sender<Message>, dims: (u32, u32)) -> Self {
         Self {
             tx,
+            dims: Mutex::new(dims),
+            pending_config: Mutex::new(None),
             // Start by waiting for an IDR so the client begins on one.
             dropping: AtomicBool::new(true),
             last_request: Mutex::new(Instant::now() - KEYFRAME_COOLDOWN),
@@ -84,7 +167,42 @@ impl FrameSink {
         *self.last_request.lock().unwrap() = Instant::now() - KEYFRAME_COOLDOWN;
     }
 
+    /// The capture's picture size, as seen on the first frame and on every
+    /// change. Only a *change* is forwarded: the client already got the
+    /// initial size in its handshake.
+    fn on_size(&self, msg: Message) -> Feedback {
+        let Message::Config { width, height, .. } = &msg else {
+            return Feedback::Continue;
+        };
+        {
+            let mut dims = self.dims.lock().unwrap();
+            if *dims == (*width, *height) {
+                return Feedback::Continue;
+            }
+            *dims = (*width, *height);
+        }
+        // Frames of the old size are useless to the client now: hold video
+        // back until an IDR at the new size.
+        self.resync();
+        if let Err(mpsc::error::TrySendError::Full(m)) = self.tx.try_send(msg) {
+            *self.pending_config.lock().unwrap() = Some(m);
+        }
+        self.want_keyframe()
+    }
+
     fn push(&self, msg: Message) -> Feedback {
+        if matches!(msg, Message::Config { .. }) {
+            return self.on_size(msg);
+        }
+        // A size announcement that couldn't be queued earlier must not be
+        // overtaken by video.
+        let pending = self.pending_config.lock().unwrap().take();
+        if let Some(cfg) = pending {
+            if let Err(mpsc::error::TrySendError::Full(m)) = self.tx.try_send(cfg) {
+                *self.pending_config.lock().unwrap() = Some(m);
+                return self.want_keyframe();
+            }
+        }
         let is_key =
             matches!(&msg, Message::Video { flags, .. } if flags & kdesk_proto::FLAG_KEYFRAME != 0);
         if self.dropping.load(Ordering::Relaxed) {
@@ -114,14 +232,17 @@ async fn read_message(r: &mut OwnedReadHalf) -> Result<Message> {
     Ok(Message::decode(kind, &payload)?)
 }
 
-async fn serve_client(stream: TcpStream, cfg: &Config) -> Result<()> {
+async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
 
     // 1. Handshake.
-    let hello = tokio::time::timeout(Duration::from_secs(10), read_message(&mut reader))
-        .await
-        .context("client didn't say hello in time")??;
+    let hello = tokio::select! {
+        r = tokio::time::timeout(Duration::from_secs(10), read_message(&mut reader)) => {
+            r.context("client didn't say hello in time")??
+        }
+        _ = ctl.stopped() => return Ok(()),
+    };
     let Message::Hello {
         version,
         width,
@@ -135,9 +256,19 @@ async fn serve_client(stream: TcpStream, cfg: &Config) -> Result<()> {
         bail!("client speaks protocol v{version}, this host speaks v{PROTOCOL_VERSION}");
     }
     info!("hello from '{name}' ({width}x{height})");
+    ctl.emit(Event::ClientConnected { name });
 
-    // 2. Virtual screen. This is where the desktop shows its dialog.
-    let mut portal = PortalSession::open(cfg.touch_offset, cfg.input).await?;
+    // 2. Virtual screen. This is where the desktop shows its dialog, which
+    //    can sit there for as long as the user likes, so Stop must work here.
+    let mut portal = tokio::select! {
+        r = PortalSession::open(cfg.touch_offset, cfg.input) => r?,
+        _ = ctl.stopped() => return Ok(()),
+    };
+    let mut rotated_to: Option<bool> = None;
+    info!("rotate with phone: {} (phone screen {width}x{height})", if cfg.auto_rotate { "on" } else { "off" });
+    if cfg.auto_rotate {
+        rotate_to_match(width, height, &mut rotated_to).await;
+    }
     let (sw, sh) = portal.size();
     let fd = portal
         .take_pipewire_fd()
@@ -145,7 +276,7 @@ async fn serve_client(stream: TcpStream, cfg: &Config) -> Result<()> {
 
     // 3. Capture -> channel.
     let (tx, mut rx) = mpsc::channel::<Message>(QUEUE_DEPTH);
-    let sink = Arc::new(FrameSink::new(tx.clone()));
+    let sink = Arc::new(FrameSink::new(tx.clone(), (sw, sh)));
     let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
     let capture = Capture::start(
         fd,
@@ -180,10 +311,36 @@ async fn serve_client(stream: TcpStream, cfg: &Config) -> Result<()> {
             .encode(),
         )
         .await?;
+    ctl.emit(Event::Streaming {
+        width: sw,
+        height: sh,
+        input: cfg.input.as_str().to_string(),
+    });
+    let stats_ctl = ctl.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if writer.write_all(&msg.encode()).await.is_err() {
-                break;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let (mut frames, mut bytes) = (0u32, 0u64);
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    let frame = msg.encode();
+                    if matches!(msg, Message::Video { .. }) {
+                        frames += 1;
+                        bytes += frame.len() as u64;
+                    }
+                    if writer.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    stats_ctl.emit(Event::Stats {
+                        fps: frames,
+                        kbps: (bytes * 8 / 1000) as u32,
+                    });
+                    frames = 0;
+                    bytes = 0;
+                }
             }
         }
     });
@@ -216,11 +373,16 @@ async fn serve_client(stream: TcpStream, cfg: &Config) -> Result<()> {
                         debug!("client asked for a keyframe");
                         sink.resync();
                     }
+                    Ok(Message::ScreenSize { width, height }) => {
+                        if cfg.auto_rotate {
+                            rotate_to_match(width, height, &mut rotated_to).await;
+                        }
+                    }
                     Ok(other) => debug!("ignoring unexpected message {other:?}"),
                 }
             }
             Some(e) = err_rx.recv() => break Err(anyhow::anyhow!("capture failed: {e}")),
-            _ = tokio::signal::ctrl_c() => break Ok(()),
+            _ = ctl.stopped() => break Ok(()),
         }
     };
 
@@ -232,6 +394,40 @@ async fn serve_client(stream: TcpStream, cfg: &Config) -> Result<()> {
     portal.close().await;
     writer_task.abort();
     result
+}
+
+/// Turn the virtual monitor to match a phone screen of `width` x `height`.
+/// `last` remembers what we asked for, so a repeated size does nothing.
+/// Never fatal: if it can't be done the phone just letterboxes.
+async fn rotate_to_match(width: u32, height: u32, last: &mut Option<bool>) {
+    let Some(portrait) = display::wants_portrait(width, height) else {
+        return;
+    };
+    if *last == Some(portrait) {
+        return;
+    }
+    // The monitor can take a moment to show up in KScreen, so look a few times.
+    let mut result = Ok(Ok(display::Rotated::NoOutput));
+    for _ in 0..10 {
+        result = tokio::task::spawn_blocking(move || display::set_portrait(portrait)).await;
+        if !matches!(result, Ok(Ok(display::Rotated::NoOutput))) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    match result {
+        Ok(Ok(display::Rotated::NoOutput)) => warn!("couldn't find the virtual monitor in kscreen-doctor, not rotating"),
+        Ok(Ok(r)) => {
+            info!("phone is {}, virtual screen {:?}", if portrait { "portrait" } else { "landscape" }, r);
+            *last = Some(portrait);
+        }
+        Ok(Err(e)) => {
+            warn!("not rotating the virtual screen: {e:#}");
+            // Don't retry on every rotation if the tool is simply missing.
+            *last = Some(portrait);
+        }
+        Err(e) => warn!("rotate task failed: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -247,9 +443,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_signal_wakes_waiters() {
+        let (ctl, stop) = Control::new(|_| {});
+        let waiter = tokio::spawn({
+            let ctl = ctl.clone();
+            async move { ctl.stopped().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("stopped() should resolve")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stop_sender_also_stops() {
+        let (ctl, stop) = Control::new(|_| {});
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(1), ctl.stopped())
+            .await
+            .expect("stopped() should resolve when the sender is gone");
+    }
+
+    #[tokio::test]
+    async fn server_listens_then_stops_cleanly() {
+        use std::sync::Mutex;
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let seen = events.clone();
+        let (ctl, stop) = Control::new(move |e| seen.lock().unwrap().push(e));
+        // Port 0 isn't allowed by Config, so find a free one.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg = Config {
+            port,
+            ..Config::default()
+        };
+        let task = tokio::spawn(run(cfg, ctl));
+        for _ in 0..50 {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server should stop")
+            .unwrap()
+            .unwrap();
+        let got = events.lock().unwrap().clone();
+        assert_eq!(got.first(), Some(&Event::Listening { port }));
+        assert_eq!(got.last(), Some(&Event::Stopped));
+    }
+
+    #[tokio::test]
     async fn starts_on_a_keyframe() {
         let (tx, mut rx) = mpsc::channel(4);
-        let sink = FrameSink::new(tx);
+        let sink = FrameSink::new(tx, (1920, 1080));
         assert_eq!(sink.push(video(false)), Feedback::WantKeyframe);
         assert!(rx.try_recv().is_err(), "delta frame must not be forwarded");
         assert_eq!(sink.push(video(true)), Feedback::Continue);
@@ -261,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn drops_until_keyframe_after_overflow() {
         let (tx, mut rx) = mpsc::channel(2);
-        let sink = FrameSink::new(tx);
+        let sink = FrameSink::new(tx, (1920, 1080));
         sink.push(video(true));
         sink.push(video(false));
         // Queue (2) is full now.
@@ -281,7 +535,7 @@ mod tests {
     #[tokio::test]
     async fn resync_waits_for_the_next_keyframe() {
         let (tx, mut rx) = mpsc::channel(8);
-        let sink = FrameSink::new(tx);
+        let sink = FrameSink::new(tx, (1920, 1080));
         sink.push(video(true));
         sink.push(video(false));
         while rx.try_recv().is_ok() {}
@@ -297,8 +551,58 @@ mod tests {
     #[tokio::test]
     async fn keyframe_requests_are_throttled() {
         let (tx, _rx) = mpsc::channel(2);
-        let sink = FrameSink::new(tx);
+        let sink = FrameSink::new(tx, (1920, 1080));
         assert_eq!(sink.push(video(false)), Feedback::WantKeyframe);
         assert_eq!(sink.push(video(false)), Feedback::Continue);
+    }
+
+    fn size(w: u32, h: u32) -> Message {
+        Message::Config {
+            version: kdesk_proto::PROTOCOL_VERSION,
+            width: w,
+            height: h,
+            codec: kdesk_proto::CODEC_H264,
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_size_is_not_repeated() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let sink = FrameSink::new(tx, (1920, 1080));
+        assert_eq!(sink.push(size(1920, 1080)), Feedback::Continue);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn size_change_is_announced_and_restarts_on_a_keyframe() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sink = FrameSink::new(tx, (1920, 1080));
+        sink.push(video(true));
+        assert!(matches!(rx.try_recv(), Ok(Message::Video { .. })));
+
+        // The monitor was rotated.
+        assert_eq!(sink.push(size(1080, 1920)), Feedback::WantKeyframe);
+        assert_eq!(rx.try_recv().unwrap(), size(1080, 1920));
+        // Old-size deltas still in flight are dropped, the new IDR gets through.
+        sink.push(video(false));
+        assert!(rx.try_recv().is_err());
+        sink.push(video(true));
+        assert!(matches!(rx.try_recv(), Ok(Message::Video { .. })));
+        // Same size again: nothing more to say.
+        assert_eq!(sink.push(size(1080, 1920)), Feedback::Continue);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn size_change_survives_a_full_queue() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let sink = FrameSink::new(tx, (1920, 1080));
+        sink.push(video(true)); // queue (1) is now full
+        sink.push(size(1080, 1920)); // can't be queued yet
+
+        assert!(matches!(rx.try_recv(), Ok(Message::Video { .. })));
+        // The next frame can't overtake the announcement.
+        sink.push(video(true));
+        assert_eq!(rx.try_recv().unwrap(), size(1080, 1920));
     }
 }

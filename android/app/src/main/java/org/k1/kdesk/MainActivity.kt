@@ -1,6 +1,7 @@
 package org.k1.kdesk
 
 import android.app.Activity
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -82,13 +83,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         }
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitSurface() }
 
-        // The host should see the phone's real screen, landscape-first.
-        val dm = resources.displayMetrics
+        // The host turns its virtual screen to match whatever way up we are.
         connection = HostConnection(
             port = Protocol.DEFAULT_PORT,
             deviceName = Build.MODEL ?: "Android",
-            screenWidth = max(dm.widthPixels, dm.heightPixels),
-            screenHeight = min(dm.widthPixels, dm.heightPixels),
+            screenSize = { currentScreenSize() },
             listener = this,
         )
         decoder = VideoDecoder(
@@ -118,6 +117,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
             videoH = 0
         }
         super.onStop()
+    }
+
+    /** configChanges is set, so rotating lands here instead of recreating us. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val (w, h) = currentScreenSize()
+        connection.send(Protocol.screenSize(w, h))
+        fitSurface()
+    }
+
+    private fun currentScreenSize(): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        return Pair(dm.widthPixels, dm.heightPixels)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

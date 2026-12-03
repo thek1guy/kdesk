@@ -21,6 +21,7 @@ OPTIONS:
                                pointer single-finger mouse
         --touch-offset       Add the virtual screen's position to touch coordinates
                              (try this if touches land on the wrong monitor)
+        --no-rotate          Don't turn the virtual screen when the phone rotates
         --forget             Delete the saved portal permission and exit
     -h, --help               Print this help
 
@@ -37,11 +38,44 @@ pub enum EncoderPref {
     Nv,
 }
 
+impl EncoderPref {
+    pub const ALL: [EncoderPref; 4] = [Self::Auto, Self::X264, Self::Va, Self::Nv];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::X264 => "x264",
+            Self::Va => "va",
+            Self::Nv => "nv",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Eis,
     Touch,
     Pointer,
+}
+
+impl InputMode {
+    pub const ALL: [InputMode; 3] = [Self::Eis, Self::Touch, Self::Pointer];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eis => "eis",
+            Self::Touch => "touch",
+            Self::Pointer => "pointer",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == s)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +85,8 @@ pub struct Config {
     pub encoder: EncoderPref,
     pub input: InputMode,
     pub touch_offset: bool,
+    /// Turn the virtual monitor to match the phone (portrait/landscape).
+    pub auto_rotate: bool,
     pub forget: bool,
 }
 
@@ -62,6 +98,7 @@ impl Default for Config {
             encoder: EncoderPref::Auto,
             input: InputMode::Eis,
             touch_offset: false,
+            auto_rotate: true,
             forget: false,
         }
     }
@@ -97,23 +134,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Conf
                 }
             }
             "-e" | "--encoder" => {
-                cfg.encoder = match value("--encoder")?.as_str() {
-                    "auto" => EncoderPref::Auto,
-                    "x264" => EncoderPref::X264,
-                    "va" => EncoderPref::Va,
-                    "nv" => EncoderPref::Nv,
-                    other => bail!("unknown encoder '{other}' (auto, x264, va, nv)"),
-                };
+                let v = value("--encoder")?;
+                cfg.encoder = EncoderPref::parse(&v)
+                    .with_context(|| format!("unknown encoder '{v}' (auto, x264, va, nv)"))?;
             }
             "--input" => {
-                cfg.input = match value("--input")?.as_str() {
-                    "eis" => InputMode::Eis,
-                    "touch" => InputMode::Touch,
-                    "pointer" => InputMode::Pointer,
-                    other => bail!("unknown input mode '{other}' (eis, touch, pointer)"),
-                };
+                let v = value("--input")?;
+                cfg.input = InputMode::parse(&v)
+                    .with_context(|| format!("unknown input mode '{v}' (eis, touch, pointer)"))?;
             }
             "--touch-offset" => cfg.touch_offset = true,
+            "--no-rotate" => cfg.auto_rotate = false,
             "--forget" => cfg.forget = true,
             other => bail!("unknown option '{other}' (try --help)"),
         }
@@ -121,12 +152,94 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Conf
     Ok(Some(cfg))
 }
 
-fn token_path() -> Result<PathBuf> {
+fn config_dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
     };
-    Ok(base.join("kdesk").join("restore_token"))
+    Ok(base.join("kdesk"))
+}
+
+fn token_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("restore_token"))
+}
+
+fn settings_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("settings"))
+}
+
+impl Config {
+    /// Settings the GUI saved last time, over the defaults. Unknown or
+    /// invalid lines are ignored, so an old or hand-edited file never stops
+    /// the app from starting.
+    pub fn load_saved() -> Config {
+        settings_path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| Config::from_settings_text(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = settings_path()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, self.to_settings_text())
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    pub fn to_settings_text(&self) -> String {
+        format!(
+            "port={}\nbitrate_kbps={}\nencoder={}\ninput={}\ntouch_offset={}\nauto_rotate={}\n",
+            self.port,
+            self.bitrate_kbps,
+            self.encoder.as_str(),
+            self.input.as_str(),
+            self.touch_offset,
+            self.auto_rotate
+        )
+    }
+
+    pub fn from_settings_text(text: &str) -> Config {
+        let mut cfg = Config::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "port" => {
+                    if let Ok(p) = v.parse::<u16>() {
+                        if p != 0 {
+                            cfg.port = p;
+                        }
+                    }
+                }
+                "bitrate_kbps" => {
+                    if let Ok(b) = v.parse::<u32>() {
+                        if b != 0 {
+                            cfg.bitrate_kbps = b;
+                        }
+                    }
+                }
+                "encoder" => {
+                    if let Some(e) = EncoderPref::parse(v) {
+                        cfg.encoder = e;
+                    }
+                }
+                "input" => {
+                    if let Some(m) = InputMode::parse(v) {
+                        cfg.input = m;
+                    }
+                }
+                "touch_offset" => cfg.touch_offset = v == "true",
+                "auto_rotate" => cfg.auto_rotate = v != "false",
+                _ => {}
+            }
+        }
+        cfg
+    }
 }
 
 /// The portal hands out a token after the first approval so later runs can
@@ -188,6 +301,44 @@ mod tests {
         assert_eq!(c.encoder, EncoderPref::X264);
         assert!(c.touch_offset);
         assert!(c.forget);
+        assert_eq!(c.input, InputMode::Eis);
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let c = Config {
+            port: 9001,
+            bitrate_kbps: 30_000,
+            encoder: EncoderPref::Va,
+            input: InputMode::Pointer,
+            touch_offset: true,
+            auto_rotate: false,
+            forget: false,
+        };
+        let back = Config::from_settings_text(&c.to_settings_text());
+        assert_eq!(back.port, 9001);
+        assert_eq!(back.bitrate_kbps, 30_000);
+        assert_eq!(back.encoder, EncoderPref::Va);
+        assert_eq!(back.input, InputMode::Pointer);
+        assert!(back.touch_offset);
+        assert!(!back.auto_rotate);
+    }
+
+    #[test]
+    fn rotate_defaults_on_and_can_be_disabled() {
+        assert!(parse(&[]).unwrap().unwrap().auto_rotate);
+        assert!(!parse(&["--no-rotate"]).unwrap().unwrap().auto_rotate);
+        assert!(Config::from_settings_text("").auto_rotate);
+    }
+
+    #[test]
+    fn settings_ignore_garbage() {
+        let c = Config::from_settings_text(
+            "port=0\nbitrate_kbps=abc\nencoder=magic\ninput=pen\nnonsense\n=\nport=7000\n",
+        );
+        assert_eq!(c.port, 7000);
+        assert_eq!(c.bitrate_kbps, 12_000);
+        assert_eq!(c.encoder, EncoderPref::Auto);
         assert_eq!(c.input, InputMode::Eis);
     }
 

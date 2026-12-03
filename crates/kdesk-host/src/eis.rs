@@ -193,6 +193,12 @@ async fn run(
                             }
                         }
                     }
+                    EiEvent::DeviceRemoved(e) => {
+                        if active.as_ref().is_some_and(|a| a.device == e.device) {
+                            warn!("EIS: touch device removed (screen layout changed?)");
+                            active = None;
+                        }
+                    }
                     EiEvent::DevicePaused(e) => {
                         if active.as_ref().is_some_and(|a| a.device == e.device) {
                             warn!("EIS: touch device paused");

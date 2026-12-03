@@ -25,6 +25,7 @@ object Protocol {
     const val KIND_PING = 0x20
     const val KIND_PONG = 0x21
     const val KIND_REQUEST_KEYFRAME = 0x30
+    const val KIND_SCREEN_SIZE = 0x31
 
     const val CODEC_H264 = 1
 
@@ -60,6 +61,14 @@ object Protocol {
 
     fun pong(token: Long): ByteArray =
         frame(KIND_PONG, ByteBuffer.allocate(8).putLong(token).array())
+
+    /** The phone's screen as it is right now; sent again when it rotates. */
+    fun screenSize(width: Int, height: Int): ByteArray {
+        val b = ByteBuffer.allocate(8)
+        b.putInt(width)
+        b.putInt(height)
+        return frame(KIND_SCREEN_SIZE, b.array())
+    }
 
     fun requestKeyframe(): ByteArray = frame(KIND_REQUEST_KEYFRAME, ByteArray(0))
 

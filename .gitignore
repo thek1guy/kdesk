@@ -1,2 +1,16 @@
 /target
 *.log
+target/
+.gradle/
+build/
+.idea/
+*.iml
+local.properties
+*.apk
+*.flatpak
+/flatpak/.flatpak-builder/
+/flatpak/build-dir/
+/flatpak/repo/
+/flatpak/.venv/
+/flatpak/cargo-sources.json
+/flatpak/flatpak-cargo-generator.py
