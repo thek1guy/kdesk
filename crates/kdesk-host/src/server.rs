@@ -1,5 +1,5 @@
-//! TCP server. Listens on localhost only (the phone reaches it through
-//! `adb reverse`), serves one client at a time.
+//! TCP server. Listens on localhost for USB (`adb reverse`) and, in wireless
+//! mode, on the network for paired phones. Serves one client at a time.
 
 use anyhow::{bail, Context, Result};
 use crate::display;
@@ -8,14 +8,15 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{tcp::OwnedReadHalf, TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::capture::{Capture, Feedback};
 use crate::config::Config;
 use crate::portal::PortalSession;
+use crate::wifi;
 
 /// What the server tells whoever is driving it (the GUI, or nobody).
 #[derive(Debug, Clone, PartialEq)]
@@ -93,31 +94,55 @@ pub async fn run(cfg: Config, ctl: Control) -> Result<()> {
         "listening on 127.0.0.1:{} - run: adb reverse tcp:{} tcp:{}",
         cfg.port, cfg.port, cfg.port
     );
+    let mut wireless = if cfg.wifi {
+        let port = wifi::port_for(cfg.port);
+        let listener = wifi::Listener::bind(port).await?;
+        info!("wireless: listening for paired phones on port {port}");
+        Some(listener)
+    } else {
+        None
+    };
     ctl.emit(Event::Listening { port: cfg.port });
 
     loop {
-        tokio::select! {
+        let result = tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
                 info!("client connected from {peer}");
-                let reason = match serve_client(stream, &cfg, &ctl).await {
-                    Ok(()) => {
-                        info!("client disconnected");
-                        None
-                    }
-                    Err(e) => {
-                        warn!("client session ended: {e:#}");
-                        Some(format!("{e:#}"))
-                    }
-                };
-                ctl.emit(Event::ClientDisconnected { reason });
-                if *ctl.shutdown.borrow() {
-                    break;
+                stream.set_nodelay(true)?;
+                let (reader, writer) = stream.into_split();
+                serve_client(reader, writer, &cfg, &ctl).await
+            }
+            Some((stream, peer)) = async {
+                match wireless.as_mut() {
+                    Some(w) => w.accept().await,
+                    None => std::future::pending().await,
                 }
-                ctl.emit(Event::Listening { port: cfg.port });
+            } => {
+                info!("serving {peer} over Wi-Fi");
+                let (reader, writer) = tokio::io::split(stream);
+                serve_client(reader, writer, &cfg, &ctl).await
             }
             _ = ctl.stopped() => break,
+        };
+        let reason = match result {
+            Ok(()) => {
+                info!("client disconnected");
+                None
+            }
+            Err(e) => {
+                warn!("client session ended: {e:#}");
+                Some(format!("{e:#}"))
+            }
+        };
+        ctl.emit(Event::ClientDisconnected { reason });
+        if *ctl.shutdown.borrow() {
+            break;
         }
+        if let Some(w) = wireless.as_mut() {
+            w.drain();
+        }
+        ctl.emit(Event::Listening { port: cfg.port });
     }
     info!("shutting down");
     ctl.emit(Event::Stopped);
@@ -223,7 +248,7 @@ impl FrameSink {
     }
 }
 
-async fn read_message(r: &mut OwnedReadHalf) -> Result<Message> {
+async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<Message> {
     let mut header = [0u8; HEADER_LEN];
     r.read_exact(&mut header).await?;
     let (kind, len) = kdesk_proto::parse_header(header)?;
@@ -232,9 +257,16 @@ async fn read_message(r: &mut OwnedReadHalf) -> Result<Message> {
     Ok(Message::decode(kind, &payload)?)
 }
 
-async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = stream.into_split();
+async fn serve_client<R, W>(
+    mut reader: R,
+    mut writer: W,
+    cfg: &Config,
+    ctl: &Control,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
 
     // 1. Handshake.
     let hello = tokio::select! {
@@ -320,6 +352,8 @@ async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<
             .encode(),
         )
         .await?;
+    // TLS buffers; a plain socket doesn't care.
+    writer.flush().await?;
     ctl.emit(Event::Streaming {
         width: sw,
         height: sh,
@@ -338,7 +372,7 @@ async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<
                         frames += 1;
                         bytes += frame.len() as u64;
                     }
-                    if writer.write_all(&frame).await.is_err() {
+                    if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
                         break;
                     }
                 }

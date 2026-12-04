@@ -22,6 +22,7 @@ OPTIONS:
         --touch-offset       Add the virtual screen's position to touch coordinates
                              (try this if touches land on the wrong monitor)
         --no-rotate          Don't turn the virtual screen when the phone rotates
+        --wifi               Also accept paired phones over Wi-Fi (prints the link)
         --forget             Delete the saved portal permission and exit
     -h, --help               Print this help
 
@@ -88,6 +89,8 @@ pub struct Config {
     /// Turn the virtual monitor to match the phone (portrait/landscape).
     pub auto_rotate: bool,
     pub forget: bool,
+    /// Also accept paired phones over the network.
+    pub wifi: bool,
 }
 
 impl Default for Config {
@@ -100,6 +103,7 @@ impl Default for Config {
             touch_offset: false,
             auto_rotate: true,
             forget: false,
+            wifi: false,
         }
     }
 }
@@ -146,13 +150,14 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Conf
             "--touch-offset" => cfg.touch_offset = true,
             "--no-rotate" => cfg.auto_rotate = false,
             "--forget" => cfg.forget = true,
+            "--wifi" => cfg.wifi = true,
             other => bail!("unknown option '{other}' (try --help)"),
         }
     }
     Ok(Some(cfg))
 }
 
-fn config_dir() -> Result<PathBuf> {
+pub(crate) fn config_dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
@@ -191,13 +196,14 @@ impl Config {
 
     pub fn to_settings_text(&self) -> String {
         format!(
-            "port={}\nbitrate_kbps={}\nencoder={}\ninput={}\ntouch_offset={}\nauto_rotate={}\n",
+            "port={}\nbitrate_kbps={}\nencoder={}\ninput={}\ntouch_offset={}\nauto_rotate={}\nwifi={}\n",
             self.port,
             self.bitrate_kbps,
             self.encoder.as_str(),
             self.input.as_str(),
             self.touch_offset,
-            self.auto_rotate
+            self.auto_rotate,
+            self.wifi
         )
     }
 
@@ -235,6 +241,7 @@ impl Config {
                 }
                 "touch_offset" => cfg.touch_offset = v == "true",
                 "auto_rotate" => cfg.auto_rotate = v != "false",
+                "wifi" => cfg.wifi = v == "true",
                 _ => {}
             }
         }
@@ -342,6 +349,7 @@ mod tests {
             touch_offset: true,
             auto_rotate: false,
             forget: false,
+            wifi: true,
         };
         let back = Config::from_settings_text(&c.to_settings_text());
         assert_eq!(back.port, 9001);
@@ -350,6 +358,7 @@ mod tests {
         assert_eq!(back.input, InputMode::Pointer);
         assert!(back.touch_offset);
         assert!(!back.auto_rotate);
+        assert!(back.wifi);
     }
 
     #[test]

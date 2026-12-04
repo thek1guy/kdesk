@@ -1,5 +1,6 @@
 mod autostart;
 mod backend;
+mod qr;
 mod setup;
 mod tray;
 mod ui;

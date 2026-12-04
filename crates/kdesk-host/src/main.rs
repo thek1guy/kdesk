@@ -16,6 +16,10 @@ async fn main() -> Result<()> {
         return Ok(());
     };
 
+    if cfg.wifi && !cfg.forget {
+        println!("Pair your phone with this link (or make a QR code of it):");
+        println!("{}", kdesk_host::wifi::pairing_uri(cfg.port)?);
+    }
     if cfg.forget {
         if config::forget_restore_token()? {
             println!("Saved portal permission deleted. You'll be asked again next time.");

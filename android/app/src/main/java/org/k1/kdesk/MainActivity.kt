@@ -1,6 +1,8 @@
 package org.k1.kdesk
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
@@ -134,6 +136,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
             deviceName = Build.MODEL ?: "Android",
             screenSize = { currentScreenSize() },
             listener = this,
+            pairing = { Pairing.load(this) },
         )
         decoder = VideoDecoder(
             onNeedKeyframe = { connection.send(Protocol.requestKeyframe()) },
@@ -146,6 +149,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         )
 
         hideSystemBars()
+        // Not when the system is merely restoring us with the old intent.
+        if (savedInstanceState == null) offerPairing(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        offerPairing(intent)
+    }
+
+    /**
+     * A scanned kDesk QR code arrives as a kdesk:// link. Any app or web page
+     * can send one, and whoever we pair with receives what is typed here, so
+     * ask first.
+     */
+    private fun offerPairing(intent: Intent?) {
+        val link = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
+        val pairing = Pairing.parse(link)
+        if (pairing == null) {
+            Toast.makeText(this, "That isn't a kDesk pairing code", Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Pair with this PC?")
+            .setMessage("${pairing.host}\n\nOnly accept if you just scanned the code on your own computer.")
+            .setPositiveButton("Pair") { _, _ ->
+                Pairing.save(this, link)
+                // Reconnect, now over Wi-Fi.
+                connection.stop()
+                connection.start()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun onStart() {

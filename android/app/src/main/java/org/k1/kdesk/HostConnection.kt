@@ -22,6 +22,8 @@ class HostConnection(
     /** The device's current (width, height); asked again on every reconnect. */
     private val screenSize: () -> Pair<Int, Int>,
     private val listener: Listener,
+    /** The PC paired by QR code, if any. Wi-Fi is tried first, then USB. */
+    private val pairing: () -> Pairing? = { null },
 ) {
     interface Listener {
         fun onStatus(text: String)
@@ -84,10 +86,7 @@ class HostConnection(
                 var writer: Thread? = null
                 try {
                     listener.onStatus("Connecting to the PC...")
-                    val s = Socket()
-                    socket = s
-                    s.tcpNoDelay = true
-                    s.connect(InetSocketAddress("127.0.0.1", port), CONNECT_TIMEOUT_MS)
+                    val s = open()
                     if (!active) throw IOException("stopped")
 
                     outgoing.clear()
@@ -133,11 +132,36 @@ class HostConnection(
             }
         }
 
+        private fun open(): Socket {
+            val paired = pairing()
+            if (paired != null) {
+                try {
+                    return paired.secure(dial(paired.host, paired.port), CONNECT_TIMEOUT_MS)
+                } catch (e: IOException) {
+                    if (!active) throw e
+                    closeQuietly()
+                }
+            }
+            return dial("127.0.0.1", port)
+        }
+
+        /** [socket] stays the plain one: closing it is safe from the main thread. */
+        private fun dial(host: String, port: Int): Socket {
+            val s = Socket()
+            socket = s
+            if (!active) throw IOException("stopped")
+            s.tcpNoDelay = true
+            s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            return s
+        }
+
         private fun explain(e: IOException, gotConfig: Boolean): String {
             val msg = e.message.orEmpty()
             return when {
                 msg.startsWith("host speaks protocol") || msg.startsWith("host sent") -> msg
                 gotConfig -> "Connection lost. Reconnecting..."
+                pairing() != null ->
+                    "Can't reach the PC.\n\nPress Start in kDesk and check both are on the same Wi-Fi.\nIf the PC's address changed, scan the QR code again."
                 else ->
                     "Can't reach the PC.\n\nOn the PC run:\nadb reverse tcp:$port tcp:$port\nthen start kdesk-host."
             }

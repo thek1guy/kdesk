@@ -15,6 +15,7 @@ kdesk-host = { path = "../kdesk-host" }
 gtk = { package = "gtk4", version = "0.11" }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 async-channel = "2"
+qrcode = { version = "0.14", default-features = false }
 ksni = "0.3"
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

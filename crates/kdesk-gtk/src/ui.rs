@@ -181,6 +181,8 @@ struct Ui {
     main_btn: gtk::Button,
     adb_row: adw::ActionRow,
     open_btn: gtk::Button,
+    wifi: adw::SwitchRow,
+    qr_btn: gtk::Button,
     encoder: adw::ComboRow,
     input: adw::ComboRow,
     bitrate: adw::SpinRow,
@@ -272,6 +274,16 @@ impl Ui {
         adb_row.add_suffix(&open_btn);
         let phone_group = adw::PreferencesGroup::builder().title("Phone").build();
         phone_group.add(&adb_row);
+        let wifi = adw::SwitchRow::builder()
+            .title("Wireless")
+            .subtitle("Also let paired phones connect over Wi-Fi")
+            .build();
+        let qr_btn = gtk::Button::builder()
+            .label("QR code")
+            .valign(gtk::Align::Center)
+            .build();
+        wifi.add_suffix(&qr_btn);
+        phone_group.add(&wifi);
 
         // -- settings
         let encoder = adw::ComboRow::builder()
@@ -368,6 +380,8 @@ impl Ui {
             main_btn,
             adb_row,
             open_btn,
+            wifi,
+            qr_btn,
             encoder,
             input,
             bitrate,
@@ -399,6 +413,7 @@ impl Ui {
         );
         ui.bitrate.set_value(saved.bitrate_kbps as f64);
         ui.rotate.set_active(saved.auto_rotate);
+        ui.wifi.set_active(saved.wifi);
         ui.port.set_value(saved.port as f64);
         ui.autostart.set_active(autostart::is_enabled());
         ui.loading.set(false);
@@ -465,6 +480,12 @@ impl Ui {
         let ui = self.clone();
         self.port
             .connect_value_notify(move |_| ui.settings_changed());
+
+        let ui = self.clone();
+        self.wifi
+            .connect_active_notify(move |_| ui.settings_changed());
+        let ui = self.clone();
+        self.qr_btn.connect_clicked(move |_| ui.pair());
 
         let ui = self.clone();
         self.autostart.connect_active_notify(move |row| {
@@ -549,6 +570,40 @@ impl Ui {
         self.window.present();
     }
 
+    /// Turn wireless on, make sure the server is listening, show the code.
+    fn pair(self: &Rc<Self>) {
+        let running = self.phase.borrow().is_running();
+        if running && !self.wifi.is_active() {
+            self.toast("Press Stop first, then show the QR code");
+            return;
+        }
+        self.wifi.set_active(true);
+        let config = self.config();
+        let uri = match kdesk_host::wifi::pairing_uri(config.port) {
+            Ok(uri) => uri,
+            Err(e) => {
+                self.toast(&format!("Couldn't make a pairing code: {e:#}"));
+                return;
+            }
+        };
+        if !running {
+            self.start();
+        }
+        let ui = self.clone();
+        crate::qr::show(
+            &self.window,
+            &uri,
+            kdesk_host::wifi::port_for(config.port),
+            move || {
+                ui.stop();
+                ui.toast(match kdesk_host::wifi::forget() {
+                    Ok(()) => "All phones unpaired",
+                    Err(_) => "Couldn't unpair",
+                });
+            },
+        );
+    }
+
     fn toast(&self, text: &str) {
         self.toasts.add_toast(adw::Toast::new(text));
     }
@@ -601,6 +656,7 @@ impl Ui {
         cfg.bitrate_kbps = self.bitrate.value() as u32;
         cfg.auto_rotate = self.rotate.is_active();
         cfg.port = self.port.value() as u16;
+        cfg.wifi = self.wifi.is_active();
         cfg.forget = false;
         cfg
     }
@@ -714,6 +770,7 @@ impl Ui {
             self.input.upcast_ref(),
             self.bitrate.upcast_ref(),
             self.rotate.upcast_ref(),
+            self.wifi.upcast_ref(),
             self.port.upcast_ref(),
         ] {
             row.set_sensitive(editable);

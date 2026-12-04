@@ -9,3 +9,4 @@ pub mod eis;
 pub mod gamepad;
 pub mod portal;
 pub mod server;
+pub mod wifi;

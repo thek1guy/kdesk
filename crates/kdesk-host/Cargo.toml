@@ -29,6 +29,10 @@ gstreamer-video = { version = "0.25", optional = true }
 reis = { version = "0.7.1", features = ["tokio"] }
 futures-util = "0.3"
 evdev = "0.13.2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+socket2 = { version = "0.6", features = ["all"] }
 
 [features]
 default = ["gst"]
