@@ -20,6 +20,9 @@ finish-args:
   # System tray icon (StatusNotifierItem)
   - --talk-name=org.kde.StatusNotifierWatcher
   - --own-name=org.kde.*
+  # The virtual gamepad is made through /dev/uinput, which needs device
+  # access. Remove this line if you don't want the gamepad (the rest works).
+  - --device=all
   # adb: the sandbox can't see USB, so we run the host's adb through
   # flatpak-spawn --host
   - --talk-name=org.freedesktop.Flatpak

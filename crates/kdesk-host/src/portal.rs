@@ -1,10 +1,13 @@
 //! xdg-desktop-portal session: a virtual monitor to extend onto, plus touch
 //! injection into it.
 //!
-//! One RemoteDesktop session carries both halves, so the compositor shows a
-//! single dialog (on KDE: the "Share virtual screen" picker) and touch
-//! coordinates are relative to that stream, which means they land on the
-//! virtual monitor with no extra mapping.
+//! One RemoteDesktop session carries the screen and touch, so touch
+//! coordinates are relative to that stream and land on the virtual monitor
+//! with no extra mapping.
+//!
+//! The keyboard has a second session. Touch uses EIS, and a session that has
+//! connected to EIS may no longer call the portal's Notify methods, which is
+//! how keysyms are typed.
 
 use anyhow::{bail, Context, Result};
 use ashpd::desktop::{
@@ -19,6 +22,46 @@ use tracing::{debug, info, warn};
 
 use crate::config::{self, InputMode};
 use crate::eis::{Cmd, EisTouch, StreamHint};
+
+/// A RemoteDesktop session used only for typing; it never connects to EIS.
+struct Keyboard {
+    remote: RemoteDesktop,
+    session: Session<RemoteDesktop>,
+}
+
+impl Keyboard {
+    async fn open() -> Result<Self> {
+        let remote = RemoteDesktop::new().await?;
+        let session = remote.create_session(Default::default()).await?;
+        let token = config::load_keyboard_token();
+        remote
+            .select_devices(
+                &session,
+                SelectDevicesOptions::default()
+                    .set_devices(Some(DeviceType::KEYBOARD.into()))
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                    .set_restore_token(token.as_deref()),
+            )
+            .await?
+            .response()?;
+        info!("waiting for the desktop to allow the keyboard...");
+        let started = remote
+            .start(&session, None, StartOptions::default())
+            .await?
+            .response()
+            .context("the keyboard request was cancelled or denied")?;
+        if let Some(new_token) = started.restore_token() {
+            if let Err(e) = config::save_keyboard_token(new_token) {
+                warn!("couldn't save the keyboard permission: {e:#}");
+            }
+        }
+        if !started.devices().contains(DeviceType::KEYBOARD) {
+            let _ = session.close().await;
+            bail!("keyboard access was not granted");
+        }
+        Ok(Self { remote, session })
+    }
+}
 
 pub struct PortalSession {
     remote: RemoteDesktop,
@@ -36,6 +79,8 @@ pub struct PortalSession {
     /// Pointer mode: the finger currently acting as the mouse (-1 = none).
     primary: AtomicI32,
     touch_enabled: bool,
+    /// `None` if the desktop didn't grant keyboard access.
+    keyboard: Option<Keyboard>,
     /// Held so the PipeWire connection outlives the capture pipeline.
     pipewire_fd: Option<OwnedFd>,
 }
@@ -79,10 +124,13 @@ impl PortalSession {
             .select_devices(
                 &session,
                 SelectDevicesOptions::default()
-                    .set_devices(match input {
-                        InputMode::Eis | InputMode::Touch => DeviceType::TOUCHSCREEN,
-                        InputMode::Pointer => DeviceType::POINTER,
-                    })
+                    .set_devices(Some(
+                        match input {
+                            InputMode::Eis | InputMode::Touch => DeviceType::TOUCHSCREEN,
+                            InputMode::Pointer => DeviceType::POINTER,
+                        }
+                        .into(),
+                    ))
                     .set_persist_mode(PersistMode::ExplicitlyRevoked)
                     .set_restore_token(token.as_deref()),
             )
@@ -177,6 +225,15 @@ impl PortalSession {
             .await
             .context("opening the PipeWire remote")?;
 
+        // Typing is optional: without it, video and touch still work.
+        let keyboard = match Keyboard::open().await {
+            Ok(k) => Some(k),
+            Err(e) => {
+                warn!("typing from the phone is off: {e:#}");
+                None
+            }
+        };
+
         Ok(Self {
             remote,
             session,
@@ -189,6 +246,7 @@ impl PortalSession {
             eis,
             primary: AtomicI32::new(-1),
             touch_enabled,
+            keyboard,
             pipewire_fd: Some(pipewire_fd),
         })
     }
@@ -335,6 +393,32 @@ impl PortalSession {
         Ok(())
     }
 
+    /// Did the desktop grant keyboard access?
+    pub fn keyboard_enabled(&self) -> bool {
+        self.keyboard.is_some()
+    }
+
+    /// Press or release a key (an X11 keysym) on the desktop.
+    pub async fn key(&self, keysym: u32, pressed: bool) -> Result<()> {
+        let Some(keyboard) = &self.keyboard else {
+            return Ok(());
+        };
+        keyboard
+            .remote
+            .notify_keyboard_keysym(
+                &keyboard.session,
+                keysym as i32,
+                if pressed {
+                    KeyState::Pressed
+                } else {
+                    KeyState::Released
+                },
+                Default::default(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Release a slot without caring whether it was down (cleanup path).
     pub async fn release(&self, pointer_id: u8) {
         if !self.touch_enabled {
@@ -356,6 +440,11 @@ impl PortalSession {
 
     /// End the session; the compositor removes the virtual monitor.
     pub async fn close(self) {
+        if let Some(keyboard) = self.keyboard {
+            if let Err(e) = keyboard.session.close().await {
+                warn!("closing the keyboard session: {e}");
+            }
+        }
         if let Err(e) = self.session.close().await {
             warn!("closing the portal session: {e}");
         }

@@ -1,5 +1,6 @@
 mod autostart;
 mod backend;
+mod setup;
 mod tray;
 mod ui;
 
@@ -45,6 +46,8 @@ fn main() -> glib::ExitCode {
         .application_id("org.k1.kdesk")
         .build();
     ui::install(&app, background);
+    // After the UI, so the window exists when this runs.
+    setup::install(&app);
     // Our own options are handled above; GApplication gets none.
     app.run_with_args(&["kdesk"])
 }

@@ -25,6 +25,29 @@ object Protocol {
     const val KIND_PING = 0x20
     const val KIND_PONG = 0x21
     const val KIND_REQUEST_KEYFRAME = 0x30
+    const val KIND_KEY = 0x40
+    const val KIND_CAPS = 0x04
+    const val KIND_GAMEPAD = 0x50
+    const val KIND_GAMEPAD_ATTACH = 0x51
+
+    /** Gamepad button bits, same as `kdesk_proto::pad` on the host. */
+    object Pad {
+        const val A = 1 shl 0
+        const val B = 1 shl 1
+        const val X = 1 shl 2
+        const val Y = 1 shl 3
+        const val LB = 1 shl 4
+        const val RB = 1 shl 5
+        const val BACK = 1 shl 6
+        const val START = 1 shl 7
+        const val GUIDE = 1 shl 8
+        const val L3 = 1 shl 9
+        const val R3 = 1 shl 10
+        const val DPAD_UP = 1 shl 11
+        const val DPAD_DOWN = 1 shl 12
+        const val DPAD_LEFT = 1 shl 13
+        const val DPAD_RIGHT = 1 shl 14
+    }
     const val KIND_SCREEN_SIZE = 0x31
 
     const val CODEC_H264 = 1
@@ -61,6 +84,34 @@ object Protocol {
 
     fun pong(token: Long): ByteArray =
         frame(KIND_PONG, ByteBuffer.allocate(8).putLong(token).array())
+
+    /**
+     * The whole pad. Sticks are -32768..32767 with positive Y *down*;
+     * triggers are 0..255.
+     */
+    fun gamepad(buttons: Int, lx: Int, ly: Int, rx: Int, ry: Int, lt: Int, rt: Int): ByteArray {
+        val b = ByteBuffer.allocate(14)
+        b.putInt(buttons)
+        b.putShort(lx.coerceIn(-32768, 32767).toShort())
+        b.putShort(ly.coerceIn(-32768, 32767).toShort())
+        b.putShort(rx.coerceIn(-32768, 32767).toShort())
+        b.putShort(ry.coerceIn(-32768, 32767).toShort())
+        b.put(lt.coerceIn(0, 255).toByte())
+        b.put(rt.coerceIn(0, 255).toByte())
+        return frame(KIND_GAMEPAD, b.array())
+    }
+
+    /** The overlay opened (true) or closed (false); the host's pad exists while attached. */
+    fun gamepadAttach(attached: Boolean): ByteArray =
+        frame(KIND_GAMEPAD_ATTACH, byteArrayOf(if (attached) 1 else 0))
+
+    /** A key press or release as an X11 keysym. */
+    fun key(keysym: Int, pressed: Boolean): ByteArray {
+        val b = ByteBuffer.allocate(5)
+        b.putInt(keysym)
+        b.put(if (pressed) 1 else 0)
+        return frame(KIND_KEY, b.array())
+    }
 
     /** The phone's screen as it is right now; sent again when it rotates. */
     fun screenSize(width: Int, height: Int): ByteArray {
@@ -113,6 +164,10 @@ object Protocol {
                 // The access unit is payload[9..]; keep the array, skip the copy.
                 HostMessage.Video(ptsUs = pts, flags = flags, data = payload, offset = 9)
             }
+            KIND_CAPS -> {
+                need(kind, payload, 2)
+                HostMessage.Caps(keyboard = payload[0].toInt() != 0, gamepad = payload[1].toInt() != 0)
+            }
             KIND_PING -> {
                 need(kind, payload, 8)
                 HostMessage.Ping(b.getLong())
@@ -140,6 +195,9 @@ sealed interface HostMessage {
         val isKeyframe: Boolean get() = flags and Protocol.FLAG_KEYFRAME != 0
         val size: Int get() = data.size - offset
     }
+
+    /** What the host can do: keyboard typing, a virtual gamepad. */
+    data class Caps(val keyboard: Boolean, val gamepad: Boolean) : HostMessage
 
     data class Ping(val token: Long) : HostMessage
     data class Pong(val token: Long) : HostMessage

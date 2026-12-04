@@ -28,6 +28,7 @@ gstreamer-app = { version = "0.25", optional = true }
 gstreamer-video = { version = "0.25", optional = true }
 reis = { version = "0.7.1", features = ["tokio"] }
 futures-util = "0.3"
+evdev = "0.13.2"
 
 [features]
 default = ["gst"]

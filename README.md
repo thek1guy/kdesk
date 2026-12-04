@@ -60,6 +60,37 @@ framework Views only. Run it on a device or in Waydroid.
 - `HostConnection.kt` dials `127.0.0.1:7420` and reconnects until stopped.
 - `VideoDecoder.kt` is MediaCodec into the SurfaceView. It starts on a keyframe and, when it falls behind, drops everything and asks the host for a new one.
 - `MainActivity.kt` is the full-screen letterboxed video; multitouch is normalised over the video rectangle.
+- **Buttons:** a keyboard button and an exit button sit in the black bars the letterbox leaves (or float in a corner when there's no spare room). The keyboard types into the PC as X11 keysyms (`Keys.kt`, `KeyCaptureView.kt`), so any character works whatever the PC's layout. The host asks the portal for keyboard access along with touch, so the desktop's dialog appears once more after updating.
+
+## Keyboard and gamepad
+
+The phone shows a small bar with three buttons, in the black space the
+letterbox leaves (or floating in a corner if there isn't any): keyboard,
+gamepad, exit.
+
+- **Keyboard** opens the phone's keyboard and types on the PC. The host asks
+  the desktop portal for keyboard access along with touch, so the desktop's
+  dialog appears once more after updating.
+- **Gamepad** draws an Xbox-style controller over the picture: two sticks
+  (tap a stick to click it), a d-pad, A/B/X/Y, bumpers, triggers and
+  Back / Guide / Start. Touches that miss a control fall through to the
+  desktop, so you can still use the screen. The host makes a virtual Xbox 360
+  pad while the overlay is open (and removes it when you close it).
+- **Exit** disconnects and closes the app.
+
+The gamepad is made through `/dev/uinput`, which the desktop portals can't do
+for us. It needs write access once:
+
+```sh
+sudo install -Dm644 packaging/70-kdesk-uinput.rules /etc/udev/rules.d/70-kdesk-uinput.rules
+echo uinput | sudo tee /etc/modules-load.d/uinput.conf
+sudo modprobe uinput
+sudo udevadm control --reload && sudo udevadm trigger /dev/uinput
+```
+
+Check with `test -w /dev/uinput && echo ok`. Without it the gamepad button is
+dimmed and says why when tapped; everything else still works. (The Flatpak asks
+for `--device=all` for this; remove it from the manifest if you'd rather not.)
 
 ## GUI
 
@@ -223,7 +254,10 @@ Hello message is the next thing to add.
 crates/kdesk-proto   wire protocol (shared types, encode/decode, tests)
 crates/kdesk-gtk     GTK4 / libadwaita GUI (ui, backend, tray, autostart)
 flatpak/             manifest, metainfo, icon, build.sh
+packaging/           udev rule for /dev/uinput
 crates/kdesk-host    adb.rs      detect the phone, set up the USB tunnel
+                     gamepad.rs  virtual Xbox pad through /dev/uinput
+                     display.rs  rotate the virtual monitor with the phone
                      eis.rs      touch through the portal's libei channel
                      portal.rs   virtual screen + touch via ashpd
                      capture.rs  PipeWire -> H.264 via GStreamer

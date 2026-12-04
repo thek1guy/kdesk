@@ -6,5 +6,6 @@ pub mod capture;
 pub mod config;
 pub mod display;
 pub mod eis;
+pub mod gamepad;
 pub mod portal;
 pub mod server;

@@ -93,6 +93,30 @@ class ProtocolTest {
     }
 
     @Test
+    fun gamepadMatchesTheHostBytes() {
+        // Same bytes as the Rust header_layout_is_stable test.
+        assertArrayEquals(
+            bytes(0x50, 0, 0, 0, 14, 0, 0, 0, 0x81, 0, 1, 0xFF, 0xFF, 1, 0, 0, 0, 9, 255),
+            Protocol.gamepad(Protocol.Pad.A or Protocol.Pad.START, 1, -1, 256, 0, 9, 255),
+        )
+        assertArrayEquals(bytes(0x51, 0, 0, 0, 1, 1), Protocol.gamepadAttach(true))
+    }
+
+    @Test
+    fun capsAreDecoded() {
+        assertEquals(HostMessage.Caps(keyboard = true, gamepad = false), Protocol.decode(Protocol.KIND_CAPS, bytes(1, 0)))
+    }
+
+    @Test
+    fun keyMatchesTheHostBytes() {
+        // Same bytes as the Rust header_layout_is_stable test.
+        assertArrayEquals(
+            bytes(0x40, 0, 0, 0, 5, 0, 0, 0xFF, 0x0D, 1),
+            Protocol.key(0xFF0D, true),
+        )
+    }
+
+    @Test
     fun screenSizeMatchesTheHostBytes() {
         // Same bytes as the Rust header_layout_is_stable test.
         assertArrayEquals(

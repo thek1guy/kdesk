@@ -17,8 +17,11 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -45,6 +48,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
     private lateinit var statusView: TextView
     private lateinit var connection: HostConnection
     private lateinit var decoder: VideoDecoder
+    private lateinit var toolbar: LinearLayout
+    private lateinit var keyView: KeyCaptureView
+    private lateinit var gamepadView: GamepadView
+    private lateinit var keyboardBtn: ToolIconView
+    private lateinit var gamepadBtn: ToolIconView
+    private var keyboardShown = false
+
+    /** What the PC said it can do (main thread). Unknown until the host's Caps arrives. */
+    private var keyboardCap = false
+    private var gamepadCap = false
+    private var gamepadOn = false
 
     /** Main thread only. True while video is on screen. */
     private var streaming = false
@@ -73,6 +87,37 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER,
             ),
+        )
+        // The on-screen gamepad sits over the video; touches that miss its controls fall through to the video.
+        gamepadView = GamepadView(this) { state, buttonsChanged ->
+            connection.send(
+                Protocol.gamepad(state.buttons, state.lx, state.ly, state.rx, state.ry, state.lt, state.rt),
+                droppable = !buttonsChanged,
+            )
+        }
+        gamepadView.visibility = View.GONE
+        gamepadView.setInsets(0, 0, dp(64), 0)
+        root.addView(gamepadView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // Keys typed on the on-screen keyboard land here, then go to the PC.
+        keyView = KeyCaptureView(this) { keysym, pressed ->
+            connection.send(Protocol.key(keysym, pressed))
+        }
+        root.addView(keyView, FrameLayout.LayoutParams(1, 1))
+
+        // Side bar: keyboard, gamepad, exit.
+        toolbar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        keyboardBtn = toolButton(ToolIconView.Kind.KEYBOARD) { toggleKeyboard() }
+        gamepadBtn = toolButton(ToolIconView.Kind.GAMEPAD) { toggleGamepad() }
+        // Dimmed until the host says what it can do (its Caps message).
+        keyboardBtn.available = false
+        gamepadBtn.available = false
+        toolbar.addView(keyboardBtn)
+        toolbar.addView(gamepadBtn)
+        toolbar.addView(toolButton(ToolIconView.Kind.EXIT) { exitApp() })
+        root.addView(
+            toolbar,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.TOP),
         )
         setContentView(root)
 
@@ -175,6 +220,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         }
     }
 
+    override fun onCaps(keyboard: Boolean, gamepad: Boolean) {
+        main.post {
+            keyboardCap = keyboard
+            gamepadCap = gamepad
+            keyboardBtn.available = keyboard
+            gamepadBtn.available = gamepad
+            if (!gamepad && gamepadOn) setGamepad(false)
+        }
+    }
+
     override fun onVideo(msg: HostMessage.Video) {
         decoder.submit(msg)
     }
@@ -184,6 +239,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
             decoder.stop()
             videoW = 0
             videoH = 0
+        }
+        // The host's pad is gone with the connection; close the overlay to match.
+        main.post {
+            keyboardCap = false
+            gamepadCap = false
+            if (gamepadOn) setGamepad(false, tellHost = false)
         }
     }
 
@@ -213,6 +274,101 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         statusView.visibility = View.VISIBLE
     }
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun toolButton(kind: ToolIconView.Kind, onClick: () -> Unit): ToolIconView =
+        ToolIconView(this, kind).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+            setOnClickListener { onClick() }
+        }
+
+    private fun toggleGamepad() {
+        if (!gamepadCap) {
+            Toast.makeText(
+                this,
+                "No gamepad on this PC. kDesk needs write access to /dev/uinput (see the README).",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        setGamepad(!gamepadOn)
+    }
+
+    private fun setGamepad(on: Boolean, tellHost: Boolean = true) {
+        gamepadOn = on
+        gamepadView.visibility = if (on) View.VISIBLE else View.GONE
+        gamepadBtn.active = on
+        if (tellHost) connection.send(Protocol.gamepadAttach(on))
+    }
+
+    private fun toggleKeyboard() {
+        if (!keyboardCap) {
+            Toast.makeText(
+                this,
+                "The desktop didn't allow keyboard access. Approve it in the screen-share dialog, then reconnect.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        if (keyboardShown) {
+            imm.hideSoftInputFromWindow(keyView.windowToken, 0)
+        } else {
+            keyView.requestFocus()
+            imm.showSoftInput(keyView, InputMethodManager.SHOW_FORCED)
+        }
+        keyboardShown = !keyboardShown
+    }
+
+    /** Disconnect and close the app. The PC drops the virtual screen when the connection ends. */
+    private fun exitApp() {
+        connection.stop()
+        finishAndRemoveTask()
+    }
+
+    /**
+     * Put the buttons in the black bars the letterbox leaves, if they're wide
+     * enough, so they never cover the desktop. Otherwise float them small and
+     * translucent in a corner.
+     */
+    private fun placeToolbar(cw: Int, ch: Int, vw: Int, vh: Int) {
+        val need = dp(56)
+        val sideSpare = (cw - vw) / 2
+        val topSpare = (ch - vh) / 2
+        val vertical: Boolean
+        val gravity: Int
+        val alpha: Float
+        when {
+            sideSpare >= need -> {
+                vertical = true
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                alpha = 1f
+            }
+            topSpare >= need -> {
+                vertical = false
+                gravity = Gravity.END or Gravity.TOP
+                alpha = 1f
+            }
+            else -> {
+                vertical = true
+                gravity = Gravity.END or Gravity.TOP
+                alpha = 0.6f
+            }
+        }
+        val orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        // keep the gamepad controls off the bar
+        if (vertical) gamepadView.setInsets(0, 0, dp(64), 0) else gamepadView.setInsets(0, dp(64), 0, 0)
+        val lp = toolbar.layoutParams as FrameLayout.LayoutParams
+        // Only touch the layout when something changed, or this loops through
+        // the layout listener forever.
+        if (toolbar.orientation != orientation || lp.gravity != gravity || toolbar.alpha != alpha) {
+            toolbar.orientation = orientation
+            toolbar.alpha = alpha
+            lp.gravity = gravity
+            toolbar.layoutParams = lp
+        }
+    }
+
     /** Letterbox the surface to the stream's aspect ratio, centred. */
     private fun fitSurface() {
         val vw: Int
@@ -228,6 +384,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         val scale = min(cw.toFloat() / vw, ch.toFloat() / vh)
         val w = (vw * scale).roundToInt()
         val h = (vh * scale).roundToInt()
+        placeToolbar(cw, ch, w, h)
         val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
         if (lp.width != w || lp.height != h || lp.gravity != Gravity.CENTER) {
             lp.width = w

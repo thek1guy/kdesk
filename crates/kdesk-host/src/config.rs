@@ -242,29 +242,57 @@ impl Config {
     }
 }
 
-/// The portal hands out a token after the first approval so later runs can
-/// skip the dialog. Missing file is not an error.
-pub fn load_restore_token() -> Option<String> {
-    let text = std::fs::read_to_string(token_path().ok()?).ok()?;
+/// The keyboard has a portal session of its own, so it has its own token.
+fn keyboard_token_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("keyboard_restore_token"))
+}
+
+fn load_token(path: Result<PathBuf>) -> Option<String> {
+    let text = std::fs::read_to_string(path.ok()?).ok()?;
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
 
-pub fn save_restore_token(token: &str) -> Result<()> {
-    let path = token_path()?;
+fn save_token(path: Result<PathBuf>, token: &str) -> Result<()> {
+    let path = path?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&path, token).with_context(|| format!("writing {}", path.display()))
 }
 
-pub fn forget_restore_token() -> Result<bool> {
-    let path = token_path()?;
+fn remove_token(path: Result<PathBuf>) -> Result<bool> {
+    let path = path?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
+}
+
+/// The portal hands out a token after the first approval so later runs can
+/// skip the dialog. Missing file is not an error.
+pub fn load_restore_token() -> Option<String> {
+    load_token(token_path())
+}
+
+pub fn save_restore_token(token: &str) -> Result<()> {
+    save_token(token_path(), token)
+}
+
+pub fn load_keyboard_token() -> Option<String> {
+    load_token(keyboard_token_path())
+}
+
+pub fn save_keyboard_token(token: &str) -> Result<()> {
+    save_token(keyboard_token_path(), token)
+}
+
+/// Delete both saved permissions. `true` if there was anything to delete.
+pub fn forget_restore_token() -> Result<bool> {
+    let screen = remove_token(token_path())?;
+    let keyboard = remove_token(keyboard_token_path())?;
+    Ok(screen || keyboard)
 }
 
 #[cfg(test)]

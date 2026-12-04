@@ -22,6 +22,10 @@
 //! | 0x20 | Ping   | either       | token u64                                             |
 //! | 0x21 | Pong   | either       | token u64                                             |
 //! | 0x30 | RequestKeyframe | client->host | (empty)                                      |
+//! | 0x04 | Caps | host->client | keyboard u8, gamepad u8 (1 = this host can do it)       |
+//! | 0x50 | GamepadState | client->host | buttons u32, lx i16, ly i16, rx i16, ry i16, lt u8, rt u8 |
+//! | 0x51 | GamepadAttach | client->host | attached u8 (the virtual pad exists while 1)        |
+//! | 0x40 | Key | client->host | keysym u32 (X11), state u8 (1 = down, 0 = up) |
 //! | 0x31 | ScreenSize | client->host | width u32, height u32 (the device's screen as it is now) |
 //!
 //! Touch coordinates are normalised: `0` is the left/top edge of the video and
@@ -46,7 +50,45 @@ pub const KIND_PING: u8 = 0x20;
 pub const KIND_PONG: u8 = 0x21;
 pub const KIND_REQUEST_KEYFRAME: u8 = 0x30;
 pub const KIND_SCREEN_SIZE: u8 = 0x31;
+pub const KIND_KEY: u8 = 0x40;
+pub const KIND_CAPS: u8 = 0x04;
+pub const KIND_GAMEPAD: u8 = 0x50;
+pub const KIND_GAMEPAD_ATTACH: u8 = 0x51;
 
+/// Gamepad button bits for [`GamepadState::buttons`].
+pub mod pad {
+    pub const A: u32 = 1 << 0;
+    pub const B: u32 = 1 << 1;
+    pub const X: u32 = 1 << 2;
+    pub const Y: u32 = 1 << 3;
+    pub const LB: u32 = 1 << 4;
+    pub const RB: u32 = 1 << 5;
+    pub const BACK: u32 = 1 << 6;
+    pub const START: u32 = 1 << 7;
+    pub const GUIDE: u32 = 1 << 8;
+    pub const L3: u32 = 1 << 9;
+    pub const R3: u32 = 1 << 10;
+    pub const DPAD_UP: u32 = 1 << 11;
+    pub const DPAD_DOWN: u32 = 1 << 12;
+    pub const DPAD_LEFT: u32 = 1 << 13;
+    pub const DPAD_RIGHT: u32 = 1 << 14;
+}
+
+/// The whole pad at one moment. Sending full state (not changes) means a
+/// lost message is repaired by the next one.
+///
+/// Sticks run -32768..=32767 and, like evdev, **positive Y is down**.
+/// Triggers run 0..=255.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GamepadState {
+    pub buttons: u32,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+    pub lt: u8,
+    pub rt: u8,
+}
 pub const CODEC_H264: u8 = 1;
 
 /// Video flag: this access unit starts with an IDR frame.
@@ -120,6 +162,15 @@ pub enum Message {
     /// The device's screen size right now (sent again when it rotates), so the
     /// host can turn the virtual monitor to match.
     ScreenSize { width: u32, height: u32 },
+    /// A key press or release, as an X11 keysym (so any character works,
+    /// whatever the PC's keyboard layout). Unicode `U` is `0x0100_0000 | U`.
+    Key { keysym: u32, pressed: bool },
+    /// What this host can actually do, so the client can grey things out.
+    Caps { keyboard: bool, gamepad: bool },
+    GamepadState(GamepadState),
+    /// The client opened or closed its gamepad overlay. The host's virtual
+    /// pad exists only while attached.
+    GamepadAttach { attached: bool },
 }
 
 /// Split a 5-byte header into `(kind, payload_len)`.
@@ -155,6 +206,10 @@ impl Message {
             Message::Pong(_) => KIND_PONG,
             Message::RequestKeyframe => KIND_REQUEST_KEYFRAME,
             Message::ScreenSize { .. } => KIND_SCREEN_SIZE,
+            Message::Key { .. } => KIND_KEY,
+            Message::Caps { .. } => KIND_CAPS,
+            Message::GamepadState(_) => KIND_GAMEPAD,
+            Message::GamepadAttach { .. } => KIND_GAMEPAD_ATTACH,
         }
     }
 
@@ -211,6 +266,23 @@ impl Message {
                 payload.extend_from_slice(&width.to_be_bytes());
                 payload.extend_from_slice(&height.to_be_bytes());
             }
+            Message::Key { keysym, pressed } => {
+                payload.extend_from_slice(&keysym.to_be_bytes());
+                payload.push(*pressed as u8);
+            }
+            Message::Caps { keyboard, gamepad } => {
+                payload.push(*keyboard as u8);
+                payload.push(*gamepad as u8);
+            }
+            Message::GamepadState(g) => {
+                payload.extend_from_slice(&g.buttons.to_be_bytes());
+                for v in [g.lx, g.ly, g.rx, g.ry] {
+                    payload.extend_from_slice(&v.to_be_bytes());
+                }
+                payload.push(g.lt);
+                payload.push(g.rt);
+            }
+            Message::GamepadAttach { attached } => payload.push(*attached as u8),
         }
         let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
         frame.push(self.kind());
@@ -274,6 +346,37 @@ impl Message {
                 })
             }
             KIND_REQUEST_KEYFRAME => Ok(Message::RequestKeyframe),
+            KIND_CAPS => {
+                need(kind, p, 2)?;
+                Ok(Message::Caps {
+                    keyboard: p[0] != 0,
+                    gamepad: p[1] != 0,
+                })
+            }
+            KIND_GAMEPAD => {
+                need(kind, p, 14)?;
+                let i16_at = |o: usize| i16::from_be_bytes([p[o], p[o + 1]]);
+                Ok(Message::GamepadState(GamepadState {
+                    buttons: u32::from_be_bytes([p[0], p[1], p[2], p[3]]),
+                    lx: i16_at(4),
+                    ly: i16_at(6),
+                    rx: i16_at(8),
+                    ry: i16_at(10),
+                    lt: p[12],
+                    rt: p[13],
+                }))
+            }
+            KIND_GAMEPAD_ATTACH => {
+                need(kind, p, 1)?;
+                Ok(Message::GamepadAttach { attached: p[0] != 0 })
+            }
+            KIND_KEY => {
+                need(kind, p, 5)?;
+                Ok(Message::Key {
+                    keysym: u32::from_be_bytes([p[0], p[1], p[2], p[3]]),
+                    pressed: p[4] != 0,
+                })
+            }
             KIND_SCREEN_SIZE => {
                 need(kind, p, 8)?;
                 Ok(Message::ScreenSize {
@@ -325,6 +428,24 @@ mod tests {
         roundtrip(Message::Ping(42));
         roundtrip(Message::Pong(u64::MAX));
         roundtrip(Message::RequestKeyframe);
+        roundtrip(Message::Caps {
+            keyboard: true,
+            gamepad: false,
+        });
+        roundtrip(Message::GamepadAttach { attached: true });
+        roundtrip(Message::GamepadState(GamepadState {
+            buttons: pad::A | pad::DPAD_LEFT,
+            lx: -32768,
+            ly: 32767,
+            rx: 1,
+            ry: -1,
+            lt: 255,
+            rt: 7,
+        }));
+        roundtrip(Message::Key {
+            keysym: 0xFF0D,
+            pressed: true,
+        });
         roundtrip(Message::ScreenSize {
             width: 1080,
             height: 2400,
@@ -369,6 +490,31 @@ mod tests {
             vec![0x20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]
         );
         assert_eq!(Message::RequestKeyframe.encode(), vec![0x30, 0, 0, 0, 0]);
+        assert_eq!(
+            Message::Caps { keyboard: true, gamepad: false }.encode(),
+            vec![0x04, 0, 0, 0, 2, 1, 0]
+        );
+        assert_eq!(
+            Message::GamepadAttach { attached: true }.encode(),
+            vec![0x51, 0, 0, 0, 1, 1]
+        );
+        assert_eq!(
+            Message::GamepadState(GamepadState {
+                buttons: pad::A | pad::START,
+                lx: 1,
+                ly: -1,
+                rx: 256,
+                ry: 0,
+                lt: 9,
+                rt: 255,
+            })
+            .encode(),
+            vec![0x50, 0, 0, 0, 14, 0, 0, 0, 0x81, 0, 1, 0xFF, 0xFF, 1, 0, 0, 0, 9, 255]
+        );
+        assert_eq!(
+            Message::Key { keysym: 0xFF0D, pressed: true }.encode(),
+            vec![0x40, 0, 0, 0, 5, 0, 0, 0xFF, 0x0D, 1]
+        );
         assert_eq!(
             Message::ScreenSize { width: 1, height: 2 }.encode(),
             vec![0x31, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 2]

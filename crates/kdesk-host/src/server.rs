@@ -311,6 +311,15 @@ async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<
             .encode(),
         )
         .await?;
+    writer
+        .write_all(
+            &Message::Caps {
+                keyboard: portal.keyboard_enabled(),
+                gamepad: crate::gamepad::available(),
+            }
+            .encode(),
+        )
+        .await?;
     ctl.emit(Event::Streaming {
         width: sw,
         height: sh,
@@ -347,6 +356,9 @@ async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<
 
     // 5. Touch and pings in, until anything ends the session.
     let mut down: HashSet<u8> = HashSet::new();
+    let mut keys_down: HashSet<u32> = HashSet::new();
+    // The virtual gamepad exists only while the phone has its overlay open.
+    let mut pad: Option<crate::gamepad::VirtualPad> = None;
     let result: Result<()> = loop {
         tokio::select! {
             msg = read_message(&mut reader) => {
@@ -373,6 +385,33 @@ async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<
                         debug!("client asked for a keyframe");
                         sink.resync();
                     }
+                    Ok(Message::GamepadAttach { attached }) => {
+                        if attached && pad.is_none() {
+                            match crate::gamepad::VirtualPad::create() {
+                                Ok(p) => pad = Some(p),
+                                Err(e) => warn!("no virtual gamepad: {e:#}"),
+                            }
+                        } else if !attached {
+                            pad = None; // dropping it lifts every button and removes the device
+                        }
+                    }
+                    Ok(Message::GamepadState(state)) => {
+                        if let Some(p) = pad.as_mut() {
+                            if let Err(e) = p.update(state) {
+                                warn!("gamepad update failed: {e:#}");
+                            }
+                        }
+                    }
+                    Ok(Message::Key { keysym, pressed }) => {
+                        if pressed {
+                            keys_down.insert(keysym);
+                        } else {
+                            keys_down.remove(&keysym);
+                        }
+                        if let Err(e) = portal.key(keysym, pressed).await {
+                            warn!("key injection failed: {e:#}");
+                        }
+                    }
                     Ok(Message::ScreenSize { width, height }) => {
                         if cfg.auto_rotate {
                             rotate_to_match(width, height, &mut rotated_to).await;
@@ -390,6 +429,9 @@ async fn serve_client(stream: TcpStream, cfg: &Config, ctl: &Control) -> Result<
     drop(capture);
     for id in down {
         portal.release(id).await;
+    }
+    for keysym in keys_down {
+        let _ = portal.key(keysym, false).await;
     }
     portal.close().await;
     writer_task.abort();
