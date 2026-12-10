@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::audio;
 use crate::capture::{Capture, Feedback};
 use crate::config::Config;
 use crate::portal::PortalSession;
@@ -353,7 +354,21 @@ where
         )
         .await?;
     // TLS buffers; a plain socket doesn't care.
+    let audio_caps = tokio::task::spawn_blocking(audio::available)
+        .await
+        .unwrap_or_default();
+    writer
+        .write_all(
+            &Message::AudioCaps {
+                speaker: audio_caps.speaker,
+                mic: audio_caps.mic,
+            }
+            .encode(),
+        )
+        .await?;
     writer.flush().await?;
+    // Sound has its own queue, so a big video frame can't make it drop.
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(64);
     ctl.emit(Event::Streaming {
         width: sw,
         height: sh,
@@ -376,6 +391,13 @@ where
                         break;
                     }
                 }
+                Some(pcm) = audio_rx.recv() => {
+                    if writer.write_all(&Message::Audio(pcm).encode()).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
                 _ = tick.tick() => {
                     stats_ctl.emit(Event::Stats {
                         fps: frames,
@@ -393,6 +415,9 @@ where
     let mut keys_down: HashSet<u32> = HashSet::new();
     // The virtual gamepad exists only while the phone has its overlay open.
     let mut pad: Option<crate::gamepad::VirtualPad> = None;
+    // The phone's speaker and microphone exist only while it asks for them.
+    let mut speaker: Option<audio::Speaker> = None;
+    let mut mic: Option<audio::Mic> = None;
     let result: Result<()> = loop {
         tokio::select! {
             msg = read_message(&mut reader) => {
@@ -446,6 +471,48 @@ where
                             warn!("key injection failed: {e:#}");
                         }
                     }
+                    Ok(Message::AudioControl { speaker: want_speaker, mic: want_mic }) => {
+                        if want_speaker && speaker.is_none() && audio_caps.speaker {
+                            let tx = audio_tx.clone();
+                            let started = tokio::task::spawn_blocking(move || {
+                                audio::Speaker::start(move |pcm| {
+                                    let _ = tx.try_send(pcm);
+                                })
+                            })
+                            .await;
+                            match started {
+                                Ok(Ok(s)) => {
+                                    info!("phone speaker on: pick \"kDesk Phone\" as the output");
+                                    speaker = Some(s);
+                                }
+                                Ok(Err(e)) => warn!("no phone speaker: {e:#}"),
+                                Err(e) => warn!("phone speaker task failed: {e}"),
+                            }
+                        } else if !want_speaker {
+                            if let Some(s) = speaker.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(s)).await;
+                            }
+                        }
+                        if want_mic && mic.is_none() && audio_caps.mic {
+                            match tokio::task::spawn_blocking(audio::Mic::start).await {
+                                Ok(Ok(m)) => {
+                                    info!("phone microphone on: pick \"kDesk-Phone-Mic\" as the input");
+                                    mic = Some(m);
+                                }
+                                Ok(Err(e)) => warn!("no phone microphone: {e:#}"),
+                                Err(e) => warn!("phone microphone task failed: {e}"),
+                            }
+                        } else if !want_mic {
+                            if let Some(m) = mic.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(m)).await;
+                            }
+                        }
+                    }
+                    Ok(Message::Mic(pcm)) => {
+                        if let Some(m) = &mic {
+                            m.push(pcm);
+                        }
+                    }
                     Ok(Message::ScreenSize { width, height }) => {
                         if cfg.auto_rotate {
                             rotate_to_match(width, height, &mut rotated_to).await;
@@ -461,6 +528,11 @@ where
 
     // 6. Teardown, in order: stop video, lift every finger, drop the monitor.
     drop(capture);
+    let _ = tokio::task::spawn_blocking(move || {
+        drop(speaker);
+        drop(mic);
+    })
+    .await;
     for id in down {
         portal.release(id).await;
     }

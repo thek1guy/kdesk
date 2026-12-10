@@ -29,6 +29,8 @@ class HostConnection(
         fun onStatus(text: String)
         fun onConfig(width: Int, height: Int)
         fun onCaps(keyboard: Boolean, gamepad: Boolean)
+        fun onAudioCaps(speaker: Boolean, mic: Boolean) {}
+        fun onAudio(msg: HostMessage.Audio) {}
         fun onVideo(msg: HostMessage.Video)
         fun onDisconnected()
     }
@@ -109,6 +111,8 @@ class HostConnection(
                                 listener.onConfig(m.width, m.height)
                             }
                             is HostMessage.Caps -> listener.onCaps(m.keyboard, m.gamepad)
+                            is HostMessage.AudioCaps -> listener.onAudioCaps(m.speaker, m.mic)
+                            is HostMessage.Audio -> listener.onAudio(m)
                             is HostMessage.Video -> listener.onVideo(m)
                             is HostMessage.Ping -> send(Protocol.pong(m.token))
                             else -> Unit

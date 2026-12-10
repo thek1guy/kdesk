@@ -2,6 +2,7 @@
 //! the same server through [`server::run`].
 
 pub mod adb;
+pub mod audio;
 pub mod capture;
 pub mod config;
 pub mod display;

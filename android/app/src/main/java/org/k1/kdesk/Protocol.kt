@@ -27,6 +27,10 @@ object Protocol {
     const val KIND_REQUEST_KEYFRAME = 0x30
     const val KIND_KEY = 0x40
     const val KIND_CAPS = 0x04
+    const val KIND_AUDIO_CAPS = 0x05
+    const val KIND_AUDIO = 0x60
+    const val KIND_MIC = 0x61
+    const val KIND_AUDIO_CONTROL = 0x62
     const val KIND_GAMEPAD = 0x50
     const val KIND_GAMEPAD_ATTACH = 0x51
 
@@ -121,6 +125,19 @@ object Protocol {
         return frame(KIND_SCREEN_SIZE, b.array())
     }
 
+    /** What the phone wants right now: the PC's sound, and/or its own microphone. */
+    fun audioControl(speaker: Boolean, mic: Boolean): ByteArray =
+        frame(KIND_AUDIO_CONTROL, byteArrayOf(if (speaker) 1 else 0, if (mic) 1 else 0))
+
+    /** The first [length] bytes of [pcm]: 48 kHz mono 16-bit little-endian samples. */
+    fun mic(pcm: ByteArray, length: Int): ByteArray {
+        val b = ByteBuffer.allocate(HEADER_LEN + length)
+        b.put(KIND_MIC.toByte())
+        b.putInt(length)
+        b.put(pcm, 0, length)
+        return b.array()
+    }
+
     fun requestKeyframe(): ByteArray = frame(KIND_REQUEST_KEYFRAME, ByteArray(0))
 
     private fun frame(kind: Int, payload: ByteArray): ByteArray {
@@ -168,6 +185,11 @@ object Protocol {
                 need(kind, payload, 2)
                 HostMessage.Caps(keyboard = payload[0].toInt() != 0, gamepad = payload[1].toInt() != 0)
             }
+            KIND_AUDIO_CAPS -> {
+                need(kind, payload, 2)
+                HostMessage.AudioCaps(speaker = payload[0].toInt() != 0, mic = payload[1].toInt() != 0)
+            }
+            KIND_AUDIO -> HostMessage.Audio(payload)
             KIND_PING -> {
                 need(kind, payload, 8)
                 HostMessage.Ping(b.getLong())
@@ -198,6 +220,12 @@ sealed interface HostMessage {
 
     /** What the host can do: keyboard typing, a virtual gamepad. */
     data class Caps(val keyboard: Boolean, val gamepad: Boolean) : HostMessage
+
+    /** Whether the PC can play the phone's audio and take its microphone. */
+    data class AudioCaps(val speaker: Boolean, val mic: Boolean) : HostMessage
+
+    /** The PC's sound: 48 kHz stereo 16-bit little-endian PCM. */
+    class Audio(val pcm: ByteArray) : HostMessage
 
     data class Ping(val token: Long) : HostMessage
     data class Pong(val token: Long) : HostMessage

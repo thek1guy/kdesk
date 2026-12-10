@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.view.View
 
 /**
@@ -11,7 +13,7 @@ import android.view.View
  * line icon, drawn in code (no image files).
  */
 class ToolIconView(context: Context, private val kind: Kind) : View(context) {
-    enum class Kind { KEYBOARD, GAMEPAD, EXIT }
+    enum class Kind { KEYBOARD, GAMEPAD, SPEAKER, MIC, EXIT }
 
     /** Lit up, e.g. while the gamepad overlay is open. */
     var active = false
@@ -60,6 +62,28 @@ class ToolIconView(context: Context, private val kind: Kind) : View(context) {
                 // buttons
                 c.drawCircle(30f * u, 24.5f * u, 1.5f * u, solid)
                 c.drawCircle(34.5f * u, 24.5f * u, 1.5f * u, solid)
+            }
+            Kind.SPEAKER -> {
+                val cone = Path().apply {
+                    moveTo(11f * u, 20f * u)
+                    lineTo(17f * u, 20f * u)
+                    lineTo(24f * u, 14f * u)
+                    lineTo(24f * u, 34f * u)
+                    lineTo(17f * u, 28f * u)
+                    lineTo(11f * u, 28f * u)
+                    close()
+                }
+                c.drawPath(cone, line)
+                c.drawArc(RectF(16f * u, 16f * u, 32f * u, 32f * u), -50f, 100f, false, line)
+                c.drawArc(RectF(10f * u, 10f * u, 38f * u, 38f * u), -50f, 100f, false, line)
+                // Crossed out while it is off.
+                if (!active) c.drawLine(12f * u, 36f * u, 38f * u, 12f * u, line)
+            }
+            Kind.MIC -> {
+                c.drawRoundRect(19f * u, 10f * u, 29f * u, 28f * u, 5f * u, 5f * u, line)
+                c.drawArc(RectF(14f * u, 17f * u, 34f * u, 35f * u), 0f, 180f, false, line)
+                c.drawLine(24f * u, 35f * u, 24f * u, 39f * u, line)
+                c.drawLine(19f * u, 39f * u, 29f * u, 39f * u, line)
             }
             Kind.EXIT -> {
                 line.strokeWidth = 2.8f * u

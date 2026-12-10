@@ -108,6 +108,16 @@ class ProtocolTest {
     }
 
     @Test
+    fun audioMatchesTheHostBytes() {
+        // Same bytes as the Rust header_layout_is_stable test.
+        assertArrayEquals(bytes(0x62, 0, 0, 0, 2, 0, 1), Protocol.audioControl(false, true))
+        assertArrayEquals(bytes(0x61, 0, 0, 0, 2, 9, 8), Protocol.mic(bytes(9, 8, 7), 2))
+        assertEquals(HostMessage.AudioCaps(speaker = true, mic = false), Protocol.decode(Protocol.KIND_AUDIO_CAPS, bytes(1, 0)))
+        val audio = Protocol.decode(Protocol.KIND_AUDIO, bytes(7, 6)) as HostMessage.Audio
+        assertArrayEquals(bytes(7, 6), audio.pcm)
+    }
+
+    @Test
     fun keyMatchesTheHostBytes() {
         // Same bytes as the Rust header_layout_is_stable test.
         assertArrayEquals(

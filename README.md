@@ -66,7 +66,7 @@ framework Views only. Run it on a device or in Waydroid.
 
 The phone shows a small bar with three buttons, in the black space the
 letterbox leaves (or floating in a corner if there isn't any): keyboard,
-gamepad, exit.
+gamepad, speaker, microphone, exit.
 
 - **Keyboard** opens the phone's keyboard and types on the PC. The host asks
   the desktop portal for keyboard access along with touch, so the desktop's
@@ -76,7 +76,18 @@ gamepad, exit.
   Back / Guide / Start. Touches that miss a control fall through to the
   desktop, so you can still use the screen. The host makes a virtual Xbox 360
   pad while the overlay is open (and removes it when you close it).
+- **Speaker** (on by default) makes a virtual output called **kDesk-Phone**
+  on the PC. Pick it in your sound settings (or per app) and that sound plays
+  on the phone. Tap the button to turn it off.
+- **Microphone** sends the phone's microphone to the PC as a virtual input
+  called **kDesk-Phone-Mic**; pick it as the microphone in the app that needs
+  it. Android asks for microphone permission the first time. If the speaker is
+  on too, the phone cancels the echo.
 - **Exit** disconnects and closes the app.
+
+Audio needs `pactl` (package `pulseaudio-utils`) and works with PulseAudio or
+PipeWire. It is sent uncompressed (about 1.5 Mbit/s), which is fine over USB
+and Wi-Fi. The Flatpak runs `pactl` on the host through `flatpak-spawn`.
 
 The gamepad is made through `/dev/uinput`, which the desktop portals can't do
 for us. It needs write access once:
@@ -143,8 +154,8 @@ turn it on from the installed copy.
 
 ```sh
 sudo apt install flatpak-builder     # or your distro's equivalent
-flatpak install flathub org.gnome.Platform//49 org.gnome.Sdk//49 \
-  org.freedesktop.Sdk.Extension.rust-stable//25.08
+flatpak install flathub org.gnome.Platform//51 org.gnome.Sdk//51 \
+  org.freedesktop.Sdk.Extension.rust-stable//26.08
 ./flatpak/build.sh
 flatpak run org.k1.kdesk
 ```

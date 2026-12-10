@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "kdesk-gtk"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "kdesk-host"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "kdesk-proto"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "thiserror",
 ]

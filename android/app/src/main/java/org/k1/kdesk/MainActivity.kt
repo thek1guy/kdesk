@@ -1,8 +1,10 @@
 package org.k1.kdesk
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
@@ -37,6 +39,10 @@ import kotlin.math.roundToInt
  */
 class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener {
 
+    private companion object {
+        const val REQUEST_MIC = 41
+    }
+
     private val main = Handler(Looper.getMainLooper())
 
     /** Guards [surface], [videoW], [videoH] and decoder start/stop. */
@@ -55,6 +61,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
     private lateinit var gamepadView: GamepadView
     private lateinit var keyboardBtn: ToolIconView
     private lateinit var gamepadBtn: ToolIconView
+    private lateinit var speakerBtn: ToolIconView
+    private lateinit var micBtn: ToolIconView
+
+    private val player = AudioPlayer()
+    private val micCapture = MicCapture { pcm, n -> connection.send(Protocol.mic(pcm, n), droppable = true) }
+
+    /** What the PC said it can do with audio (main thread). */
+    private var speakerCap = false
+    private var micCap = false
+
+    /** What the buttons show. The PC's sound plays here until you turn it off. */
+    private var speakerOn = true
+    private var micOn = false
     private var keyboardShown = false
 
     /** What the PC said it can do (main thread). Unknown until the host's Caps arrives. */
@@ -114,8 +133,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         // Dimmed until the host says what it can do (its Caps message).
         keyboardBtn.available = false
         gamepadBtn.available = false
+        speakerBtn = toolButton(ToolIconView.Kind.SPEAKER) { toggleSpeaker() }
+        micBtn = toolButton(ToolIconView.Kind.MIC) { toggleMic() }
+        speakerBtn.available = false
+        micBtn.available = false
+        speakerBtn.active = speakerOn
         toolbar.addView(keyboardBtn)
         toolbar.addView(gamepadBtn)
+        toolbar.addView(speakerBtn)
+        toolbar.addView(micBtn)
         toolbar.addView(toolButton(ToolIconView.Kind.EXIT) { exitApp() })
         root.addView(
             toolbar,
@@ -191,6 +217,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
 
     override fun onStop() {
         connection.stop()
+        player.stop()
+        micCapture.stop()
         synchronized(lock) {
             decoder.stop()
             videoW = 0
@@ -265,6 +293,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         }
     }
 
+    override fun onAudioCaps(speaker: Boolean, mic: Boolean) {
+        main.post {
+            speakerCap = speaker
+            micCap = mic
+            speakerBtn.available = speaker
+            micBtn.available = mic
+            applyAudio()
+        }
+    }
+
+    override fun onAudio(msg: HostMessage.Audio) {
+        player.submit(msg)
+    }
+
     override fun onVideo(msg: HostMessage.Video) {
         decoder.submit(msg)
     }
@@ -275,6 +317,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
             videoW = 0
             videoH = 0
         }
+        // The host's audio devices go with the connection too.
+        player.stop()
+        micCapture.stop()
         // The host's pad is gone with the connection; close the overlay to match.
         main.post {
             keyboardCap = false
@@ -334,6 +379,72 @@ class MainActivity : Activity(), SurfaceHolder.Callback, HostConnection.Listener
         gamepadView.visibility = if (on) View.VISIBLE else View.GONE
         gamepadBtn.active = on
         if (tellHost) connection.send(Protocol.gamepadAttach(on))
+    }
+
+    /** Make playback, the microphone and the PC agree with the buttons. Main thread. */
+    private fun applyAudio() {
+        val playing = speakerCap && speakerOn
+        if (playing) player.start() else player.stop()
+        if (micCap && micOn) {
+            if (!micCapture.start()) {
+                micOn = false
+                Toast.makeText(this, "Couldn't open the microphone", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            micCapture.stop()
+        }
+        speakerBtn.active = speakerOn
+        micBtn.active = micOn
+        connection.send(Protocol.audioControl(playing, micCap && micOn))
+    }
+
+    private fun toggleSpeaker() {
+        if (!speakerCap) {
+            Toast.makeText(
+                this,
+                "This PC can't send sound. It needs pactl (PulseAudio or PipeWire) and the GStreamer pulse plugin.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        speakerOn = !speakerOn
+        if (speakerOn) {
+            Toast.makeText(this, "On the PC, pick \"kDesk-Phone\" as the sound output", Toast.LENGTH_LONG).show()
+        }
+        applyAudio()
+    }
+
+    private fun toggleMic() {
+        if (!micCap) {
+            Toast.makeText(
+                this,
+                "This PC can't take a microphone. It needs pactl (PulseAudio or PipeWire) and the GStreamer pulse plugin.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (micOn) {
+            micOn = false
+            applyAudio()
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            micOn = true
+            Toast.makeText(this, "On the PC, pick \"kDesk-Phone-Mic\" as the microphone", Toast.LENGTH_LONG).show()
+            applyAudio()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_MIC) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            micOn = true
+            Toast.makeText(this, "On the PC, pick \"kDesk-Phone-Mic\" as the microphone", Toast.LENGTH_LONG).show()
+            applyAudio()
+        } else {
+            Toast.makeText(this, "The microphone needs permission", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun toggleKeyboard() {

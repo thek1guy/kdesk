@@ -26,6 +26,10 @@
 //! | 0x50 | GamepadState | client->host | buttons u32, lx i16, ly i16, rx i16, ry i16, lt u8, rt u8 |
 //! | 0x51 | GamepadAttach | client->host | attached u8 (the virtual pad exists while 1)        |
 //! | 0x40 | Key | client->host | keysym u32 (X11), state u8 (1 = down, 0 = up) |
+//! | 0x05 | AudioCaps | host->client | speaker u8, mic u8 (1 = this host can do it)      |
+//! | 0x60 | Audio | host->client | PCM: 48 kHz, stereo, signed 16-bit little-endian (rest) |
+//! | 0x61 | Mic | client->host | PCM: 48 kHz, mono, signed 16-bit little-endian (rest)     |
+//! | 0x62 | AudioControl | client->host | speaker u8, mic u8 (1 = wanted)                     |
 //! | 0x31 | ScreenSize | client->host | width u32, height u32 (the device's screen as it is now) |
 //!
 //! Touch coordinates are normalised: `0` is the left/top edge of the video and
@@ -52,6 +56,10 @@ pub const KIND_REQUEST_KEYFRAME: u8 = 0x30;
 pub const KIND_SCREEN_SIZE: u8 = 0x31;
 pub const KIND_KEY: u8 = 0x40;
 pub const KIND_CAPS: u8 = 0x04;
+pub const KIND_AUDIO_CAPS: u8 = 0x05;
+pub const KIND_AUDIO: u8 = 0x60;
+pub const KIND_MIC: u8 = 0x61;
+pub const KIND_AUDIO_CONTROL: u8 = 0x62;
 pub const KIND_GAMEPAD: u8 = 0x50;
 pub const KIND_GAMEPAD_ATTACH: u8 = 0x51;
 
@@ -171,6 +179,14 @@ pub enum Message {
     /// The client opened or closed its gamepad overlay. The host's virtual
     /// pad exists only while attached.
     GamepadAttach { attached: bool },
+    /// Whether this host can play phone audio and offer a phone microphone.
+    AudioCaps { speaker: bool, mic: bool },
+    /// The PC's sound for the phone: 48 kHz stereo s16le.
+    Audio(Vec<u8>),
+    /// The phone's microphone: 48 kHz mono s16le.
+    Mic(Vec<u8>),
+    /// What the phone wants right now. Sent whenever either changes.
+    AudioControl { speaker: bool, mic: bool },
 }
 
 /// Split a 5-byte header into `(kind, payload_len)`.
@@ -210,6 +226,10 @@ impl Message {
             Message::Caps { .. } => KIND_CAPS,
             Message::GamepadState(_) => KIND_GAMEPAD,
             Message::GamepadAttach { .. } => KIND_GAMEPAD_ATTACH,
+            Message::AudioCaps { .. } => KIND_AUDIO_CAPS,
+            Message::Audio(_) => KIND_AUDIO,
+            Message::Mic(_) => KIND_MIC,
+            Message::AudioControl { .. } => KIND_AUDIO_CONTROL,
         }
     }
 
@@ -283,6 +303,11 @@ impl Message {
                 payload.push(g.rt);
             }
             Message::GamepadAttach { attached } => payload.push(*attached as u8),
+            Message::AudioCaps { speaker, mic } | Message::AudioControl { speaker, mic } => {
+                payload.push(*speaker as u8);
+                payload.push(*mic as u8);
+            }
+            Message::Audio(pcm) | Message::Mic(pcm) => payload.extend_from_slice(pcm),
         }
         let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
         frame.push(self.kind());
@@ -370,6 +395,17 @@ impl Message {
                 need(kind, p, 1)?;
                 Ok(Message::GamepadAttach { attached: p[0] != 0 })
             }
+            KIND_AUDIO_CAPS | KIND_AUDIO_CONTROL => {
+                need(kind, p, 2)?;
+                let (speaker, mic) = (p[0] != 0, p[1] != 0);
+                Ok(if kind == KIND_AUDIO_CAPS {
+                    Message::AudioCaps { speaker, mic }
+                } else {
+                    Message::AudioControl { speaker, mic }
+                })
+            }
+            KIND_AUDIO => Ok(Message::Audio(p.to_vec())),
+            KIND_MIC => Ok(Message::Mic(p.to_vec())),
             KIND_KEY => {
                 need(kind, p, 5)?;
                 Ok(Message::Key {
@@ -433,6 +469,10 @@ mod tests {
             gamepad: false,
         });
         roundtrip(Message::GamepadAttach { attached: true });
+        roundtrip(Message::AudioCaps { speaker: true, mic: false });
+        roundtrip(Message::AudioControl { speaker: false, mic: true });
+        roundtrip(Message::Audio(vec![1, 2, 3, 4]));
+        roundtrip(Message::Mic(vec![]));
         roundtrip(Message::GamepadState(GamepadState {
             buttons: pad::A | pad::DPAD_LEFT,
             lx: -32768,
@@ -490,6 +530,16 @@ mod tests {
             vec![0x20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]
         );
         assert_eq!(Message::RequestKeyframe.encode(), vec![0x30, 0, 0, 0, 0]);
+        assert_eq!(
+            Message::AudioCaps { speaker: true, mic: false }.encode(),
+            vec![0x05, 0, 0, 0, 2, 1, 0]
+        );
+        assert_eq!(
+            Message::AudioControl { speaker: false, mic: true }.encode(),
+            vec![0x62, 0, 0, 0, 2, 0, 1]
+        );
+        assert_eq!(Message::Mic(vec![9, 8]).encode(), vec![0x61, 0, 0, 0, 2, 9, 8]);
+        assert_eq!(Message::Audio(vec![7]).encode(), vec![0x60, 0, 0, 0, 1, 7]);
         assert_eq!(
             Message::Caps { keyboard: true, gamepad: false }.encode(),
             vec![0x04, 0, 0, 0, 2, 1, 0]

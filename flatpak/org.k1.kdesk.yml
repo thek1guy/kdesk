@@ -1,6 +1,6 @@
 app-id: org.k1.kdesk
 runtime: org.gnome.Platform
-runtime-version: '49'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -20,6 +20,8 @@ finish-args:
   # System tray icon (StatusNotifierItem)
   - --talk-name=org.kde.StatusNotifierWatcher
   - --own-name=org.kde.*
+  # Phone audio: the PC's sound to the phone, and the phone's microphone
+  - --socket=pulseaudio
   # The virtual gamepad is made through /dev/uinput, which needs device
   # access. Remove this line if you don't want the gamepad (the rest works).
   - --device=all
@@ -52,7 +54,7 @@ modules:
   #       branch: stable
 
   # # GStreamer's x264enc element (just that plugin). Match the runtime's
-  # # GStreamer minor version (`flatpak run --command=gst-inspect-1.0 org.gnome.Platform//49 --version`).
+  # # GStreamer minor version (`flatpak run --command=gst-inspect-1.0 org.gnome.Platform//51 --version`).
   # - name: gst-plugins-ugly
   #   buildsystem: meson
   #   config-opts:

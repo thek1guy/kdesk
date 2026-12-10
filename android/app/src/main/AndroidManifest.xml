@@ -3,10 +3,15 @@
 
     <!-- The host is reached over a localhost TCP socket (adb reverse). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Only asked for when you tap the microphone button. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <uses-feature
         android:name="android.hardware.touchscreen"
         android:required="true" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
 
     <application
         android:allowBackup="false"
